@@ -2938,6 +2938,8 @@ class SActorLearner:
             int(self.actor_net.num_actions),
         )
 
+        util.log_gpu_assignment(self._logger, "actor_learner", self.device)
+
         if self.device == torch.device("cuda"):
             self._logger.info("Init. actor-learning: Using CUDA.")
         else:
@@ -5620,9 +5622,6 @@ class SActorLearner:
                 save_actor_failure(self, data, exc)
             raise
         losses, train_actor_out = out
-        if getattr(self, "planning_meta", None) is not None:
-            self.planning_meta.prepare(data, self._planning_inner_batch, self._planning_inner_rng)
-            self._planning_inner_batch = self._planning_inner_rng = None
         total_loss = losses["total_loss"]
         losses.pop("_voc_gru_loss", None)  # consumed by selective GRU adapter
         voc_total_loss = losses.pop("_voc_total_loss", None)
@@ -5673,6 +5672,20 @@ class SActorLearner:
                 voc_gate_total_loss.backward()
         if timing is not None:
             timing.time("compute gradient")
+
+        if getattr(self, "planning_meta", None) is not None:
+            # Free the ordinary backward's saved activations before building
+            # the higher-order graph. Reconstruct from the same BC batch/RNG
+            # while weights, Adam history and EMA still describe theta_t.
+            # prepare uses functional parameters/autograd.grad, so the live
+            # gradients (and staged selective VOC -> GRU VJP) stay intact.
+            # A failed meta preparation still precedes every optimizer step.
+            self.planning_meta.prepare(
+                data, self._planning_inner_batch, self._planning_inner_rng
+            )
+            self._planning_inner_batch = self._planning_inner_rng = None
+            if timing is not None:
+                timing.time("prepare planning meta")
 
         optimize_params = self.optimizer.param_groups[0]["params"]
         if self.flags.float16:

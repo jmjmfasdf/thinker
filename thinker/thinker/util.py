@@ -10645,6 +10645,18 @@ def validate_voc_actor_policy_topology(flags):
         setattr(flags, name, int(value))
     return True
 
+def log_gpu_assignment(log, role, device):
+    """Record Ray's physical allocation alongside the process-local device."""
+    import ray
+
+    gpu_ids = ray.get_gpu_ids() if ray.is_initialized() else []
+    log.info(
+        "GPU_ASSIGNMENT role=%s pid=%s ray_gpu_ids=%s visible=%s device=%s",
+        role, os.getpid(), gpu_ids, os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+        str(device),
+    )
+
+
 def alloc_res(flags, gpu_n):
     if flags.auto_res:
         flags.self_play_n = [1, 1, 2, 2][gpu_n]

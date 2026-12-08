@@ -1974,6 +1974,7 @@ class DynamicImitationResult:
     noop_action_index: Optional[int] = None
     meta_nll: Optional[torch.Tensor] = None
     meta_search_log_probs: tuple = ()
+    meta_execution_trace: Optional[torch.Tensor] = None
 
     def detached_metrics(self) -> Dict[str, float]:
         count = max(self.count, 1)
@@ -2356,6 +2357,7 @@ class DynamicImitationRunner:
             if getattr(self.flags, "reward_clip", -1) > 0:
                 self.model_net.value_clip = self.flags.reward_clip / (1-float(torch.as_tensor(gamma).detach()))
         meta_search_log_probs = []
+        meta_execution_trace = []
         states, info = planner.reset(
             self.model_net,
             initial_action=_as_numpy(batch["initial_prev_action"], np.int64),
@@ -2483,6 +2485,12 @@ class DynamicImitationRunner:
                 search = (env_out.phase[-1] == 0)
                 log_prob = actor_out.c_action_log_prob[-1]
                 meta_search_log_probs.append((cursor, torch.where(search, log_prob, torch.zeros_like(log_prob))))
+                # Discrete paths must match exactly when the outer meta
+                # graph is replayed; FP32 probabilities have roundoff noise.
+                meta_execution_trace.append(torch.cat((
+                    env_out.phase[-1].detach().reshape(-1),
+                    decision.execution_primary.detach().reshape(-1),
+                    decision.execution_control.detach().reshape(-1))))
             voc_diagnostics = (
                 _voc_trace_diagnostics(
                     actor_out,
@@ -2931,6 +2939,8 @@ class DynamicImitationRunner:
             noop_action_index=self.noop_action_index,
             meta_nll=per_stage_nll_all if self.collect_meta else None,
             meta_search_log_probs=tuple(meta_search_log_probs),
+            meta_execution_trace=(torch.stack(meta_execution_trace)
+                                  if self.collect_meta else None),
         )
 
     def rollout(

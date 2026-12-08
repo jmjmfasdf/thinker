@@ -20,6 +20,9 @@ arithmetic in the reconstruction also retains gamma derivatives. The
 observed inner trajectories, optimizer history, recurrent initial state
 and world-model parameters are conditioned upon, not differentiated as a
 full history of training. There is no virtual ModelNet optimizer step.
+The live learner completes ordinary backward before this reconstruction to
+release its saved activations. All real optimizer/EMA updates wait until
+preparation finishes, preserving the same pre-update weights and Adam history.
 
 An independently sampled human window D_out supplies mean action NLL after
 the virtual update. It is a fitting batch from the SAME subject/game and
@@ -32,6 +35,14 @@ dummies or human-action likelihood in the planning score term. Legal masks,
 epsilon mixing, forced computation and forced stopping use native execution
 probabilities. The estimator is unbiased for this CONDITIONAL outer planning
 objective, not for the complete stochastic training process.
+Outer replicas are differentiated sequentially at detached virtual-weight
+and planning-scalar leaves. Two forward-only passes obtain the paired suffix
+baselines; CPU/CUDA RNG replay with deterministic cuDNN kernels reproduces
+each trajectory for backward. Each
+outer graph is released before the next. The accumulated cotangents then
+pass through the original virtual update, preserving direct and indirect
+meta paths and pathwise/score diagnostics. This trades two extra outer
+forwards per scheduled meta update for lower peak activation memory.
 
 Only that outer BC objective is differentiated with respect to phi; neither
 the real actor optimizer nor the real world-model optimizer owns phi.
@@ -40,7 +51,7 @@ or value-change regularizer. gamma is bounded in (1e-4,1-1e-4); lambda=exp
 is positive. Nonfinite gradients fail before real updates; invalid meta
 Adam candidates restore the previous meta state and stop the run.
 
-Defaults: original-order burn-in 16 + scored 8, every 32 successful actor
+Defaults: original-order burn-in 16 + scored 6, every 32 successful actor
 updates after 100k online real steps, outer batch 4 with 2 replicas, meta
 Adam lr 1e-3 and norm clip 1. Unsupported/frozen protocols fail closed.
 No extra dataset or intermediate analysis output is read by this module.
@@ -115,8 +126,10 @@ def configure_meta(flags):
         raise ValueError("planning meta uses all-session fitting, not held-out validation")
     if int(getattr(flags, "icopro_supervised_freq", 1)) != 1:
         raise ValueError("planning meta requires an inner BC batch on every actor update")
-    if int(getattr(flags, "icopro_burn_in_steps", 1)) != 16 or int(flags.batch_length) != 8:
-        raise ValueError("planning meta requires burn-in 16 and scored length 8")
+    if int(getattr(flags, "icopro_burn_in_steps", 1)) != 16:
+        raise ValueError("planning meta requires burn-in 16")
+    if type(flags.batch_length) is not int or flags.batch_length < 1:
+        raise ValueError("planning meta requires a positive integer scored length")
     for key in ("planning_meta_every", "planning_meta_batch_size"):
         if type(getattr(flags, key)) is not int or getattr(flags, key) < 1:
             raise ValueError(f"{key} must be a positive integer")
@@ -211,6 +224,137 @@ for later scored actions; no human action or scheduler dummy is scored.
     return pathwise + score - score.detach(), pathwise, score
 
 
+def sequential_paired_bc_gradients(fast, gamma, cost, raw, rollout):
+    """Evaluate the paired estimator with one outer graph alive at a time.
+
+    rollout(parameters, gamma, cost) must reset recurrent/tree state and
+    release its runner on return. Forward-only passes supply detached peer
+    suffixes. RNG replay gives the same two paths at independent leaves.
+    Their cotangents pass through the virtual update after both outer graphs
+    are freed. The inner higher-order graph stays alive (no inner replay).
+    """
+    # Ray learners are separate processes: the driver's cuDNN settings are
+    # not inherited. RNG restoration alone cannot replay nondeterministic
+    # convolution kernels. Apply this to ALL outer forwards/backwards, then
+    # restore the worker's ordinary training configuration, even on failure.
+    with torch.backends.cudnn.flags(
+            enabled=torch.backends.cudnn.enabled,
+            benchmark=False, deterministic=True,
+            allow_tf32=torch.backends.cudnn.allow_tf32):
+        return _sequential_paired_bc_gradients(fast, gamma, cost, raw, rollout)
+
+
+def _sequential_paired_bc_gradients(fast, gamma, cost, raw, rollout):
+    device = raw.device
+
+    def rng_state():
+        return (torch.get_rng_state(),
+                torch.cuda.get_rng_state(device) if device.type == "cuda" else None)
+
+    def restore_rng(state):
+        torch.set_rng_state(state[0])
+        if state[1] is not None:
+            torch.cuda.set_rng_state(state[1], device)
+
+    def signature(result):
+        records = result.meta_search_log_probs
+        return (tuple(cursor for cursor, _ in records),
+                torch.stack([logp.detach() for _, logp in records]) if records else None,
+                getattr(result, "meta_execution_trace", None))
+
+    names = [name for name, value in fast.items() if value.requires_grad]
+    leaves = {name: value.detach().requires_grad_(value.requires_grad)
+              for name, value in fast.items()}
+    direct_gamma = gamma.detach().requires_grad_(True)
+    direct_cost = cost.detach().requires_grad_(True)
+    inputs = tuple(leaves[name] for name in names) + (direct_gamma, direct_cost)
+    references, states = [], []
+    for _ in range(2):
+        states.append(rng_state())
+        # Use the same grad-enabled kernels as the backward replay. no_grad
+        # can select different CUDA kernels and perturb sampled trajectories.
+        # Only detached summaries survive; release this graph before the next.
+        result = rollout(leaves, direct_gamma, direct_cost)
+        costs = (result.meta_nll * result.score_mask).detach()
+        references.append((costs, result.score_mask.detach(), signature(result)))
+        del result
+    final_rng = rng_state()
+    totals, paths = [None]*len(inputs), [None]*len(inputs)
+    count = references[0][1].sum().clamp_min(1)
+    suffixes = [ref[0].flip(1).cumsum(1).flip(1) for ref in references]
+
+    def replica_gradients(index):
+        restore_rng(states[index])
+        result = rollout(leaves, direct_gamma, direct_cost)
+        costs = result.meta_nll * result.score_mask
+        expected_costs, expected_mask, expected_signature = references[index]
+        actual_signature = signature(result)
+        matches = (torch.allclose(costs.detach(), expected_costs, rtol=2e-5, atol=2e-6)
+                   and torch.equal(result.score_mask, expected_mask)
+                   and actual_signature[0] == expected_signature[0]
+                   and (actual_signature[1] is None or
+                        torch.allclose(actual_signature[1], expected_signature[1], rtol=2e-5, atol=2e-6))
+                   and ((actual_signature[2] is None and expected_signature[2] is None) or
+                        (actual_signature[2] is not None and expected_signature[2] is not None
+                         and torch.equal(actual_signature[2], expected_signature[2]))))
+        if not matches:
+            def difference(actual, expected):
+                if actual is None or expected is None:
+                    return dict(actual_none=actual is None, expected_none=expected is None)
+                if actual.shape != expected.shape:
+                    return dict(actual_shape=tuple(actual.shape), expected_shape=tuple(expected.shape))
+                delta = (actual.detach().double() - expected.detach().double()).abs()
+                return dict(max_abs=float(delta.max()) if delta.numel() else 0.,
+                            unequal=int(torch.count_nonzero(actual != expected)))
+            details = dict(replica=index, costs=difference(costs, expected_costs),
+                           mask_equal=torch.equal(result.score_mask, expected_mask),
+                           cursors_equal=actual_signature[0] == expected_signature[0],
+                           log_probs=difference(actual_signature[1], expected_signature[1]),
+                           execution=difference(actual_signature[2], expected_signature[2]))
+            raise RuntimeError(f"outer meta replay changed its stochastic trajectory: {details}")
+        pathwise = costs.sum()/(2*count)
+        score = pathwise.new_zeros(())
+        own_suffix = costs.detach().flip(1).cumsum(1).flip(1)
+        for cursor, logp in result.meta_search_log_probs:
+            advantage = own_suffix[:, cursor] - suffixes[1-index][:, cursor]
+            score = score + (advantage*logp).sum()/(2*count)
+        total = torch.autograd.grad(pathwise + score, inputs,
+                                    retain_graph=True, allow_unused=True)
+        path = torch.autograd.grad(pathwise, inputs, allow_unused=True)
+        return total, path
+
+    try:
+        for index in range(2):
+            total, path = replica_gradients(index)
+            for accumulated, gradients in ((totals, total), (paths, path)):
+                for j, gradient in enumerate(gradients):
+                    if gradient is not None:
+                        if accumulated[j] is None:
+                            accumulated[j] = gradient.detach().clone()
+                        else:
+                            accumulated[j].add_(gradient)
+            del total, path
+    finally:
+        restore_rng(final_rng)
+
+    outputs = tuple(fast[name] for name in names) + (gamma, cost)
+
+    def inner_vjp(cotangents, retain_graph):
+        used = [(out, grad) for out, grad in zip(outputs, cotangents) if grad is not None]
+        if not used:
+            return torch.zeros_like(raw)
+        gradient = torch.autograd.grad(
+            tuple(out for out, _ in used), raw,
+            grad_outputs=tuple(grad for _, grad in used),
+            retain_graph=retain_graph, allow_unused=True)[0]
+        return torch.zeros_like(raw) if gradient is None else gradient
+
+    gradient = inner_vjp(totals, retain_graph=True)
+    path_gradient = inner_vjp(paths, retain_graph=False)
+    nll = sum(ref[0].sum()/count for ref in references)/2
+    return gradient, path_gradient, nll
+
+
 class FunctionalActor:
     def __init__(self, actor, parameters, buffers, mode):
         self.actor = actor
@@ -303,7 +447,12 @@ class PlanningMetaLearner:
         self.optimizer = torch.optim.Adam(self.parameters.parameters(), lr=learner.flags.planning_meta_lr)
         self.actor_updates = self.updates = 0
         self.rng = np.random.default_rng(int(learner.flags.base_seed)+720001)
-        self.metrics = {}
+        # FileWriter fixes its CSV header at the first row. Declare the full
+        # metric schema before warm-up; NaN denotes an update not yet observed.
+        self.metrics = dict(meta_nll=float("nan"), gamma_gradient=float("nan"),
+                            lambda_gradient=float("nan"), pathwise_gradient_norm=float("nan"),
+                            score_gradient_norm=float("nan"), seconds=float("nan"),
+                            skipped_no_voc_support=0.)
         self.pending = None
         if checkpoint is not None:
             if checkpoint.get("schema") != META_SCHEMA:
@@ -391,7 +540,7 @@ class PlanningMetaLearner:
                     actor_gradients = dict(zip(actor_names, grads))
                     q_loss = losses.get("_voc_total_loss")
                     if q_loss is None:
-                        self.metrics = dict(skipped_no_voc_support=1.)
+                        self.metrics.update(skipped_no_voc_support=1.)
                         return
                     q_names = [names_by_id[id(p)] for p in learner.voc_parameters]
                     q_gradients = dict(zip(q_names, torch.autograd.grad(q_loss, [parameters[n] for n in q_names],
@@ -414,13 +563,6 @@ class PlanningMetaLearner:
             scale = flags.voc_gate_temperature/flags.voc_gate_q_temperature
             fast["voc_gate_head.weight"] = scale*(ema_w[0:1]-ema_w[1:2])
             fast["voc_gate_head.bias"] = scale*(ema_b[0:1]-ema_b[1:2])
-            buffers["planning_gamma"] = gamma
-            buffers["planning_cost"] = cost
-            outer_actor = FunctionalActor(learner.actor_net, fast, buffers, "outer")
-            outer_runner = DynamicImitationRunner(outer_actor, learner.bc_model_net, flags,
-                                                 device=device, noop_action_index=learner.imitation_noop_action_index)
-            outer_runner.planning_gamma = gamma
-            outer_runner.collect_meta = True
             old_rng = learner.bc_loader.rng
             try:
                 learner.bc_loader.rng = self.rng
@@ -429,13 +571,19 @@ class PlanningMetaLearner:
             finally:
                 learner.bc_loader.rng = old_rng
             torch.manual_seed(int(self.rng.integers(0, 2**31-1)))
-            try:
-                results = [outer_runner.rollout(batch, tree_carry=bool(flags.tree_carry), training=True) for _ in range(2)]
-                objective, pathwise, score = paired_bc_surrogate(results)
-                gradient = torch.autograd.grad(objective, self.parameters.raw, retain_graph=True)[0]
-                path_gradient = torch.autograd.grad(pathwise, self.parameters.raw, allow_unused=True)[0]
-            finally:
-                outer_runner.close()
+            def outer_rollout(outer_parameters, outer_gamma, outer_cost):
+                outer_buffers = dict(buffers, planning_gamma=outer_gamma, planning_cost=outer_cost)
+                outer_actor = FunctionalActor(learner.actor_net, outer_parameters, outer_buffers, "outer")
+                runner = DynamicImitationRunner(outer_actor, learner.bc_model_net, flags,
+                                               device=device, noop_action_index=learner.imitation_noop_action_index)
+                runner.planning_gamma = outer_gamma
+                runner.collect_meta = True
+                try:
+                    return runner.rollout(batch, tree_carry=bool(flags.tree_carry), training=True)
+                finally:
+                    runner.close()
+            gradient, path_gradient, pathwise = sequential_paired_bc_gradients(
+                fast, gamma, cost, self.parameters.raw, outer_rollout)
             if not torch.isfinite(gradient).all():
                 raise FloatingPointError("nonfinite BC meta-gradient; no parameter update applied")
             self.pending = gradient.detach()
@@ -443,7 +591,7 @@ class PlanningMetaLearner:
                                 gamma_gradient=float(gradient[0]), lambda_gradient=float(gradient[1]),
                                 pathwise_gradient_norm=float(path_gradient.norm()),
                                 score_gradient_norm=float((gradient-path_gradient).norm()),
-                                seconds=time.monotonic()-started)
+                                seconds=time.monotonic()-started, skipped_no_voc_support=0.)
 
     def commit(self, actor_stepped, voc_stepped):
         if actor_stepped:

@@ -131,6 +131,166 @@ def test_paired_score_gradient_matches_exact_enumeration():
     torch.testing.assert_close(estimate, expected, rtol=1e-12, atol=1e-12)
 
 
+
+def _simultaneous_paired_gradients(fast, gamma, cost, raw, rollout):
+    from thinker.planning_meta import paired_bc_surrogate
+    results = [rollout(fast, gamma, cost) for _ in range(2)]
+    objective, pathwise, _ = paired_bc_surrogate(results)
+    gradient = torch.autograd.grad(objective, raw, retain_graph=True)[0]
+    path = torch.autograd.grad(pathwise, raw)[0]
+    return gradient, path, pathwise.detach()
+
+
+@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_sequential_outer_matches_simultaneous(seed, device):
+    from thinker.planning_meta import functional_adam, sequential_paired_bc_gradients
+    dtype = torch.float64
+    raw = torch.tensor([.7, -.9], device=device, dtype=dtype, requires_grad=True)
+    parameter = torch.nn.Parameter(torch.tensor([.2, -.5, .8], device=device, dtype=dtype))
+    optimizer = torch.optim.Adam([parameter], lr=.01)
+    parameter.grad = torch.tensor([.1, -.2, .3], device=device, dtype=dtype)
+    optimizer.step()
+    before = parameter.detach().clone()
+    def inner():
+        g = torch.sin(parameter * raw[0]) + raw[1].square() * parameter
+        fast = functional_adam({"p": parameter}, {"p": g}, optimizer, {id(parameter): "p"})
+        fast["unused"] = raw.square()
+        fast["fixed"] = raw.detach()
+        return fast, raw[0].sigmoid(), raw[1].exp()
+    mask = torch.tensor([[0, 0, 1, 1], [0, 0, 1, 0]], device=device, dtype=torch.bool)
+    def rollout(fast, gamma, cost):
+        state = fast["p"].sum().expand(2)
+        nlls, choices, execution = [], [], []
+        for cursor in range(4):
+            # Both generators are exercised on GPU, too.
+            offset = torch.rand((), dtype=dtype).to(device)
+            p = (state + gamma - cost + offset).sigmoid()
+            chosen = torch.bernoulli(p)
+            execution.append(chosen.detach().long())
+            choices.append((cursor, torch.where(chosen.bool(), p, 1-p).log()))
+            state = torch.tanh(state + chosen * gamma + fast["p"][cursor % 3])
+            nlls.append((state-cost).square()+.1)
+        return SimpleNamespace(meta_nll=torch.stack(nlls, 1), score_mask=mask,
+                               meta_search_log_probs=choices, meta_execution_trace=torch.stack(execution))
+    torch.manual_seed(seed)
+    expected = _simultaneous_paired_gradients(*inner(), raw, rollout)
+    expected_rng = torch.get_rng_state()
+    expected_cuda_rng = torch.cuda.get_rng_state(device) if device == "cuda" else None
+    torch.manual_seed(seed)
+    actual = sequential_paired_bc_gradients(*inner(), raw, rollout)
+    for a, b in zip(actual, expected):
+        torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-12)
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+    if device == "cuda":
+        assert torch.equal(torch.cuda.get_rng_state(device), expected_cuda_rng)
+    torch.testing.assert_close(parameter, before, rtol=0, atol=0)
+    assert raw.grad is None
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_sequential_outer_scopes_cudnn_replay_settings(fail):
+    from thinker.planning_meta import sequential_paired_bc_gradients
+    raw = torch.tensor([.2, -.4], requires_grad=True)
+    calls = 0
+    def rollout(fast, gamma, cost):
+        nonlocal calls
+        calls += 1
+        assert torch.backends.cudnn.deterministic
+        assert not torch.backends.cudnn.benchmark
+        assert torch.backends.cudnn.enabled
+        assert torch.backends.cudnn.allow_tf32
+        if fail and calls == 3:
+            raise RuntimeError("injected replay failure")
+        return SimpleNamespace(meta_nll=(fast["p"]+gamma+cost).square().view(1, 1),
+                               score_mask=torch.ones(1, 1, dtype=torch.bool),
+                               meta_search_log_probs=())
+    # Defaults in a new Ray worker differ from settings in the train driver.
+    # The scoped fix must also work when benchmarking was enabled upstream.
+    with torch.backends.cudnn.flags(enabled=True, benchmark=True,
+                                    deterministic=False, allow_tf32=True):
+        if fail:
+            with pytest.raises(RuntimeError, match="injected replay failure"):
+                sequential_paired_bc_gradients({"p": raw.sum()}, raw[0].sigmoid(),
+                                                raw[1].exp(), raw, rollout)
+        else:
+            result = sequential_paired_bc_gradients({"p": raw.sum()}, raw[0].sigmoid(),
+                                                    raw[1].exp(), raw, rollout)
+            assert all(torch.isfinite(v).all() for v in result)
+            assert calls == 4
+        assert not torch.backends.cudnn.deterministic
+        assert torch.backends.cudnn.benchmark
+        assert torch.backends.cudnn.enabled
+        assert torch.backends.cudnn.allow_tf32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA replay regression")
+def test_sequential_outer_convolution_matches_simultaneous():
+    from thinker.planning_meta import sequential_paired_bc_gradients
+    torch.manual_seed(701)
+    # Exercise the convolution path absent from the scalar RNG regression.
+    images = torch.randn(4, 16, 16, 16, device="cuda")
+    weight = torch.randn(8, 16, 3, 3, device="cuda") * .01
+    raw = torch.tensor([.2, -.4], device="cuda", requires_grad=True)
+    def inner():
+        return {"conv": weight * raw[0].sigmoid()}, raw[0].sigmoid(), raw[1].exp()
+    def rollout(fast, gamma, cost):
+        state = images
+        costs, logps, trace = [], [], []
+        for cursor in range(3):
+            features = torch.nn.functional.conv2d(state, fast["conv"], padding=1)
+            logits = features.mean((2, 3)) * gamma - cost
+            choice = torch.distributions.Categorical(logits=logits).sample()
+            logp = logits.log_softmax(-1).gather(1, choice[:, None]).squeeze(1)
+            logps.append((cursor, logp))
+            trace.append(choice)
+            costs.append(features.square().mean((1, 2, 3)) + logp.square())
+            state = state + choice[:, None, None, None] * .01
+        return SimpleNamespace(meta_nll=torch.stack(costs, 1),
+                               score_mask=torch.ones(4, 3, dtype=torch.bool, device="cuda"),
+                               meta_search_log_probs=logps, meta_execution_trace=torch.stack(trace))
+    with torch.backends.cudnn.flags(enabled=True, benchmark=False,
+                                    deterministic=True, allow_tf32=True):
+        torch.manual_seed(101)
+        expected = _simultaneous_paired_gradients(*inner(), raw, rollout)
+    with torch.backends.cudnn.flags(enabled=True, benchmark=False,
+                                    deterministic=False, allow_tf32=True):
+        torch.manual_seed(101)
+        actual = sequential_paired_bc_gradients(*inner(), raw, rollout)
+        assert not torch.backends.cudnn.deterministic
+    for observed, reference in zip(actual, expected):
+        torch.testing.assert_close(observed, reference, rtol=2e-5, atol=2e-6)
+
+
+def test_sequential_outer_rejects_changed_replay():
+    from thinker.planning_meta import sequential_paired_bc_gradients
+    raw = torch.tensor([.2, -.4], requires_grad=True)
+    calls = 0
+    def rollout(fast, gamma, cost):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(meta_nll=(fast["p"] + calls).view(1, 1),
+                               score_mask=torch.ones(1, 1, dtype=torch.bool),
+                               meta_search_log_probs=())
+    with pytest.raises(RuntimeError, match="stochastic trajectory"):
+        sequential_paired_bc_gradients({"p": raw.sum()}, raw[0].sigmoid(), raw[1].exp(), raw, rollout)
+
+
+def test_sequential_outer_rejects_changed_actions_with_equal_costs():
+    from thinker.planning_meta import sequential_paired_bc_gradients
+    raw = torch.tensor([.2, -.4], requires_grad=True)
+    calls = 0
+    def rollout(fast, gamma, cost):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(meta_nll=fast["p"].view(1, 1),
+                               score_mask=torch.ones(1, 1, dtype=torch.bool),
+                               meta_search_log_probs=(),
+                               meta_execution_trace=torch.tensor([[calls]]))
+    with pytest.raises(RuntimeError, match="stochastic trajectory"):
+        sequential_paired_bc_gradients({"p": raw.sum()}, raw[0].sigmoid(), raw[1].exp(), raw, rollout)
+
+
 def test_higher_order_gru_matches_standard_cell():
     from thinker.core.rnn import MaskedGRU
     torch.manual_seed(72)
@@ -203,9 +363,18 @@ def test_configuration_and_meta_schedule_fail_closed():
     config = str(Path(__file__).resolve().parents[1]/'config/planning_meta.yaml')
     flags = util.create_setting(args=['--config', config], save_flags=False)
     assert flags.planning_backend == 'torch' and flags.batch_length == 8
+    assert flags.actor_batch_size == flags.icopro_batch_size == 16
+    assert flags.max_depth == flags.rec_t == flags.max_search_steps == 15
+    from gymnasium import spaces
+    from thinker.model_net import ModelNet
+    model = ModelNet(spaces.Box(0, 255, (12, 84, 84), dtype=np.uint8),
+                     spaces.Discrete(6), flags, frame_stack_n=4)
+    assert any(isinstance(m, torch.nn.GroupNorm) for m in model.sr_net.RNN.modules())
     for key, value in [('float16', True), ('voc_gru_connected', False),
                        ('icopro_holdout_sessions', '4'), ('planning_meta_samples', 1),
-                       ('autotune', True), ('noise_enable', True)]:
+                       ('autotune', True), ('noise_enable', True),
+                       ('batch_length', 0), ('batch_length', -1),
+                       ('batch_length', 6.5), ('batch_length', True)]:
         bad = copy.copy(flags)
         setattr(bad, key, value)
         with pytest.raises(ValueError):
@@ -220,7 +389,8 @@ def test_configuration_and_meta_schedule_fail_closed():
     assert not meta.due()
 
 
-def test_real_learner_meta_step(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scored_length", [6, 8])
+def test_real_learner_meta_step(tmp_path, monkeypatch, scored_length):
     from tests.test_dynamic_voc_learner import _exact_projection_learner_flags, _rollout, _NullWriter
     from tests.test_dynamic_imitation_actor import _FrozenFakeModel
     from thinker.learn_actor import SActorLearner
@@ -238,7 +408,7 @@ def test_real_learner_meta_step(tmp_path, monkeypatch):
     flags.voc_gru_connected = True
     flags.voc_critic_parameterization = "common_contrast_v1"
     flags.voc_gru_gradient_scale = 10.
-    flags.batch_length = 8
+    flags.batch_length = scored_length
     flags.icopro_burn_in_steps = 16
     flags.icopro_data_path = "synthetic-test-only"
     flags.icopro_holdout_sessions = ""
@@ -256,10 +426,11 @@ def test_real_learner_meta_step(tmp_path, monkeypatch):
     actor.online_real_state_space = model.observation_space
     learner.bc_model_net = model
     learner.bc_runner = DynamicImitationRunner(actor, model, flags, device="cpu")
-    batch = dict(obs_seq=np.zeros((1, 25, 4, 8, 8), np.uint8),
-                 actions_seq=np.zeros((1, 24), np.int64),
+    edges = flags.icopro_burn_in_steps + scored_length
+    batch = dict(obs_seq=np.zeros((1, edges + 1, 4, 8, 8), np.uint8),
+                 actions_seq=np.zeros((1, edges), np.int64),
                  initial_prev_action=np.zeros(1, np.int64),
-                 score_mask=np.array([False]*16+[True]*8))
+                 score_mask=np.array([False]*16+[True]*scored_length))
     learner.bc_loader = SimpleNamespace(rng=np.random.default_rng(10),
                                        get_sequence_batch=lambda **kw: batch)
     def real_bc():
@@ -276,9 +447,62 @@ def test_real_learner_meta_step(tmp_path, monkeypatch):
     monkeypatch.setattr(meta_module, "functional_adam", capture_fast)
     MetaOut = namedtuple("MetaOut", rollout._fields+("planning_version",))
     rollout = MetaOut(*rollout, torch.zeros_like(rollout.done, dtype=torch.long))
+    initial_metric_fields = set(learner.planning_meta.metrics)
     before = learner.planning_meta.parameters.raw.detach().clone()
-    learner.consume_data((rollout, core))
+
+    # Reference the old ordering using the same real batch, frozen Adam
+    # history and outer RNG. Then compare the deferred preparation against it.
+    meta = learner.planning_meta
+    actual_prepare = meta.prepare
+    ordinary_compute = learner.compute_losses
+    reference = {}
+    def reference_before_backward(*args, **kwargs):
+        result = ordinary_compute(*args, **kwargs)
+        rng = copy.deepcopy(meta.rng.bit_generator.state)
+        metrics = dict(meta.metrics)
+        # Reference the previous simultaneous outer graphs as well as the
+        # previous placement before the real backward.
+        with monkeypatch.context() as patch:
+            patch.setattr(meta_module, "sequential_paired_bc_gradients", _simultaneous_paired_gradients)
+            actual_prepare((rollout, core), learner._planning_inner_batch,
+                           learner._planning_inner_rng)
+        reference['pending'] = meta.pending.clone()
+        reference['metrics'] = dict(meta.metrics)
+        meta.rng.bit_generator.state = rng
+        meta.metrics = metrics
+        meta.pending = None
+        return result
+
+    def prepare_after_backward(*args, **kwargs):
+        parameters = list(actor.parameters())
+        gradients = [None if p.grad is None else p.grad.clone() for p in parameters]
+        assert any(g is not None and g.abs().sum() > 0 for g in gradients)
+        weights = [p.detach().clone() for p in parameters]
+        staged = [None if g is None else g.clone()
+                  for g in learner._voc_gru_adapter.pending]
+        actual_prepare(*args, **kwargs)
+        torch.testing.assert_close(meta.pending, reference['pending'], rtol=1e-6, atol=1e-8)
+        for key in ('meta_nll', 'gamma_gradient', 'lambda_gradient',
+                    'pathwise_gradient_norm', 'score_gradient_norm'):
+            assert meta.metrics[key] == pytest.approx(reference['metrics'][key], rel=1e-6, abs=1e-8)
+        for p, weight, gradient in zip(parameters, weights, gradients):
+            torch.testing.assert_close(p, weight, rtol=0, atol=0)
+            if gradient is None:
+                assert p.grad is None
+            else:
+                torch.testing.assert_close(p.grad, gradient, rtol=0, atol=0)
+        for old, new in zip(staged, learner._voc_gru_adapter.pending):
+            if old is None:
+                assert new is None
+            else:
+                torch.testing.assert_close(new, old, rtol=0, atol=0)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(learner, 'compute_losses', reference_before_backward)
+        patch.setattr(meta, 'prepare', prepare_after_backward)
+        learner.consume_data((rollout, core))
     assert learner.planning_meta.updates == 1
+    assert set(learner.planning_meta.metrics) == initial_metric_fields
     assert int(actor.planning_version) == 1
     assert torch.isfinite(learner.planning_meta.parameters.raw).all()
     assert not torch.equal(before, learner.planning_meta.parameters.raw)
@@ -291,6 +515,19 @@ def test_real_learner_meta_step(tmp_path, monkeypatch):
     for name, p in actor.named_parameters():
         if not name.startswith("voc_gate_head."):
             torch.testing.assert_close(p, fast_snapshots[-1][name], rtol=2e-5, atol=2e-7, msg=name)
+
+    # An unsupported VOC batch must retain the initial CSV schema as well.
+    actual_losses = SActorLearner.compute_losses
+    def no_voc_losses(self, *args, **kwargs):
+        losses, aux = actual_losses(self, *args, **kwargs)
+        losses.pop("_voc_total_loss", None)
+        return losses, aux
+    with monkeypatch.context() as patch:
+        patch.setattr(SActorLearner, "compute_losses", no_voc_losses)
+        learner.planning_meta.prepare((rollout, core), batch, (torch.get_rng_state(), None))
+    assert learner.planning_meta.pending is None
+    assert learner.planning_meta.metrics["skipped_no_voc_support"] == 1
+    assert set(learner.planning_meta.metrics) == initial_metric_fields
 
     learner.save_checkpoint()
     resume_flags = copy.deepcopy(flags)
@@ -321,3 +558,40 @@ def test_real_learner_meta_step(tmp_path, monkeypatch):
     corrupted["actor_net_state_dict"]["planning_gamma"] = torch.tensor(.8)
     with pytest.raises(ValueError, match="actor buffers"):
         meta_module.restore_checkpoint_planning(restored_flags, corrupted)
+
+    # A failure after ordinary backward must not commit actor/Q/EMA/meta
+    # updates or advance their Adam histories and learning-rate schedulers.
+    def snapshot():
+        return copy.deepcopy(dict(
+            actor=actor.state_dict(),
+            actor_optimizer=learner.optimizer.state_dict(),
+            voc_optimizer=learner.voc_optimizer.state_dict(),
+            actor_scheduler=learner.scheduler.state_dict(),
+            voc_scheduler=learner.voc_scheduler.state_dict(),
+            ema_weight=learner.voc_ema_gate_weight,
+            ema_bias=learner.voc_ema_gate_bias,
+            ema_count=learner.voc_ema_gate_update_count,
+            meta=meta.state_dict(),
+        ))
+    def equal_state(actual, expected):
+        if torch.is_tensor(expected):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        elif isinstance(expected, dict):
+            assert actual.keys() == expected.keys()
+            for key in expected:
+                equal_state(actual[key], expected[key])
+        elif isinstance(expected, (tuple, list)):
+            assert len(actual) == len(expected)
+            for a, e in zip(actual, expected):
+                equal_state(a, e)
+        else:
+            assert actual == expected
+    before_failure = snapshot()
+    def fail_prepare(*args, **kwargs):
+        assert any(p.grad is not None for p in actor.parameters())
+        raise RuntimeError('injected meta failure')
+    with monkeypatch.context() as patch:
+        patch.setattr(meta, 'prepare', fail_prepare)
+        with pytest.raises(RuntimeError, match='injected meta failure'):
+            learner.consume_data((rollout, core))
+    equal_state(snapshot(), before_failure)

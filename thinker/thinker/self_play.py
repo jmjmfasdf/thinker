@@ -66,6 +66,8 @@ class SelfPlayWorker:
         else:
             self.device = torch.device("cpu")
 
+        util.log_gpu_assignment(self._logger, "self_play", self.device)
+
         self.actor_buffer = ray_obj_actor["actor_buffer"]
         self.actor_param_buffer = ray_obj_actor["actor_param_buffer"]
 

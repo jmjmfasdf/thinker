@@ -54,16 +54,17 @@ voc_gate_target_tau: 0.1
 voc_train_epsilon: 0.02
 voc_actor_policy_version_barrier: false
 min_search_steps: 1
-max_search_steps: 30
-max_depth: 30
+max_search_steps: 15
+max_depth: 15
 model_unroll_len: 30
-rec_t: 20
+rec_t: 15
 tree_carry: true
 wrapper_type: 0
 sep_im_head: true
 actor_h_encoder_norm: layer
 actor_x_encoder_norm: layer
 model_sr_dynamics_norm: group
+model_disable_bn: false
 
 # FP32 and ordinary Adam are required by the one-step functional update.
 float16: false
@@ -87,4 +88,12 @@ checkpoint_interval: 1000000
 base_seed: 701
 ray_cpu: 16
 ray_gpu: 2
+# Actor has one GPU; self-play and model learning share the other.
+auto_res: false
+self_play_n: 1
+env_n: 16
+actor_batch_size: 16
+gpu_learn_actor: 1.0
+gpu_self_play: 0.5
+gpu_learn: 0.5
 use_wandb: false

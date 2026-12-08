@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import copy
 import math
 
+import numpy as np
+
 import torch
 
 
@@ -174,11 +176,132 @@ def tree_representation(roots, cursors, context, resets, depths, steps, phases,
                               context, tuple(resets), tuple(depths), tuple(steps), tuple(phases),
                               enc_type, enc_f_type, mask_type)
     with torch.set_grad_enabled(context.gamma.requires_grad):
-        rows = []
-        for root, cursor, reset, depth, step, phase in zip(roots, cursors, resets, depths, steps, phases):
-            tail = torch.stack((context.scalar(reset), context.gamma ** int(depth),
-                                context.scalar(math.log1p(step)), context.scalar(math.log1p(depth)),
-                                context.scalar(int(phase == 0 and step == 0))))
-            rows.append(torch.cat((root.statistics(True, enc_type, enc_f_type, mask_type),
-                                   cursor.statistics(False, enc_type, enc_f_type, mask_type), tail)))
-        return torch.stack(rows)
+        return _batched_tree_representation(
+            roots, cursors, context, resets, depths, steps, phases,
+            enc_type, enc_f_type, mask_type)
+
+
+def _batched_tree_representation(roots, cursors, ctx, resets, depths, steps, phases,
+                                 enc_type, enc_f_type, mask_type):
+    """Pack CPU topology once, then evaluate all paths in parallel on device.
+
+    Horner evaluation retains the scalar reward order. Padding is skipped, so
+    short paths retain their original discount and bootstrap. Reductions reuse
+    the same evaluated paths; max(dim) retains first-tie gradient semantics.
+    Only Python/NumPy values survive this call (in last_token), never graphs.
+    """
+    batch, actions = len(roots), roots[0].num_actions
+    root_width, cursor_width = 5 * actions + 6, 5 * actions + 3
+    width = root_width + cursor_width + 5
+    literals = np.zeros((batch, width), dtype=np.float64)
+    encoded = np.zeros((batch, width), dtype=np.bool_)
+    # Every expression is (leaf bootstrap, raw flag, leaf-first rewards).
+    expressions, destinations, reductions, derived = [], [], [], []
+    groups, node_groups = [], {}
+
+    def expression(value, raw=False, rewards=()):
+        index = len(expressions)
+        expressions.append((value, raw, rewards))
+        return index
+
+    def group(node):
+        key = id(node)
+        if key not in node_groups:
+            node_groups[key] = len(groups)
+            groups.append([expression(path[0].v, path[0].raw_value,
+                                      tuple(n.r for n in path)) for path in node.paths])
+        return node_groups[key]
+
+    for row, (root, cursor) in enumerate(zip(roots, cursors)):
+        for node, offset, detailed in ((root, 0, True), (cursor, root_width, False)):
+            if mask_type == 3:
+                continue
+            out = literals[row, offset:]
+            enc = encoded[row, offset:]
+            out[node.action] = 1
+            out[actions:actions+2] = node.r, node.done
+            enc[actions] = True
+            if mask_type != 2:
+                destinations.append((row * width + offset + actions + 2,
+                                     expression(node.v, node.raw_value)))
+                enc[actions+2] = True
+            for i, child in enumerate(node.children[:actions]):
+                if mask_type != 2:
+                    out[actions+3+i] = child.logit
+                visible = mask_type not in (1, 2) and not (mask_type == 5 and not detailed)
+                if visible:
+                    g = group(child)
+                    reductions.append((row * width + offset + 2*actions+3+i, g, False))
+                    enc[2*actions+3+i] = True
+                    if mask_type != 4:
+                        reductions.append((row * width + offset + 3*actions+3+i, g, True))
+                        enc[3*actions+3+i] = True
+                    out[4*actions+3+i] = math.log1p(child.rollout_n)
+            if detailed and mask_type not in (1, 2, 4):
+                pos = row * width + offset + 5*actions+3
+                rewards = tuple(reversed(node.trail))
+                derived.append((pos, expression(0., rewards=rewards), False, node.r))
+                derived.append((pos+1, expression(node.trail_value, node.trail_value_raw, rewards),
+                                False, node.r))
+                derived.append((pos+2, group(node), True, node.r))
+                enc[5*actions+3:5*actions+6] = True
+        literals[row, -5:] = (resets[row], 0., math.log1p(steps[row]),
+                               math.log1p(depths[row]), int(phases[row] == 0 and steps[row] == 0))
+
+    gamma = ctx.gamma
+    out = gamma.new_tensor(literals).flatten()
+    # A sentinel handles empty paths/groups, including fully masked trees.
+    depth = max((len(e[2]) for e in expressions), default=0)
+    packed = np.zeros((depth + 3, len(expressions) + 1), dtype=np.float64)
+    for i, (value, raw, rewards) in enumerate(expressions):
+        packed[0, i], packed[1, i], packed[2, i] = value, raw, len(rewards)
+        packed[3:3+len(rewards), i] = rewards
+    data = gamma.new_tensor(packed)
+    values = data[0]
+    if ctx.reward_clip > 0:
+        bound = ctx.reward_clip / (1 - gamma)
+        values = torch.where(data[1].bool(), torch.clamp(values, -bound, bound), values)
+    for i in range(depth):
+        values = torch.where(data[2] > i, data[3+i] + gamma * values, values)
+
+    if groups:
+        sizes = [len(g) for g in groups]
+        max_size = max(max(sizes), 1)
+        indices = np.full((len(groups), max_size), len(expressions), dtype=np.int64)
+        for i, g in enumerate(groups):
+            indices[i, :len(g)] = g
+        counts = torch.tensor(sizes, device=gamma.device, dtype=torch.long)
+        gathered = values[torch.tensor(indices, device=gamma.device)]
+        valid = torch.arange(max_size, device=gamma.device)[None, :] < counts[:, None]
+        means = gathered.sum(dim=1) / counts.clamp_min(1)
+        maxima = gathered.masked_fill(~valid, -torch.inf).max(dim=1).values
+        maxima = torch.where(counts > 0, maxima, torch.zeros_like(maxima))
+    else:
+        means = maxima = gamma.new_empty(0)
+
+    def indices(items):
+        return torch.tensor(items, device=gamma.device, dtype=torch.long)
+
+    if destinations:
+        pos, source = zip(*destinations)
+        out = out.index_copy(0, indices(pos), values[indices(source)])
+    if reductions:
+        pos, source, use_max = zip(*reductions)
+        both = torch.cat((means, maxima))
+        source = [i + (len(groups) if m else 0) for i, m in zip(source, use_max)]
+        out = out.index_copy(0, indices(pos), both[indices(source)])
+    if derived:
+        pos, source, use_max, reward = zip(*derived)
+        both = torch.cat((values, maxima))
+        source = [i + (len(expressions)+1 if m else 0) for i, m in zip(source, use_max)]
+        out = out.index_copy(0, indices(pos),
+                             (both[indices(source)] - gamma.new_tensor(reward)) / gamma)
+    if enc_type:
+        if enc_f_type == 0:
+            transformed = out.sign() * (torch.sqrt(out.abs() + 1) - 1) + .001 * out
+        else:
+            transformed = out.sign() * torch.log1p(out.abs())
+        out = torch.where(torch.tensor(encoded.flatten(), device=gamma.device), transformed, out)
+    tail_positions = torch.arange(batch, device=gamma.device) * width + width - 4
+    out = out.index_copy(0, tail_positions, gamma ** indices(list(map(int, depths))))
+    return out.view(batch, width)

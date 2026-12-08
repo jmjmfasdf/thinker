@@ -232,6 +232,8 @@ class SModelLearner:
 
         self.reward_n = self.model_net.reward_n
 
+        util.log_gpu_assignment(self._logger, "model_learner", self.device)
+
         if self.device == torch.device("cuda"):
             self._logger.info("Init. model-learning: Using CUDA.")
         else:

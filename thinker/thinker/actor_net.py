@@ -2339,7 +2339,42 @@ class ActorNetSingle(ActorBaseNet):
             need_update = (env_out.step_status == 0) | (env_out.step_status == 3)
         requires_grad = env_out.real_states.requires_grad
         if requires_grad: need_update[0] = True
-        assert torch.all(need_update == need_update[:,[0]]), f"expect uniform step_status, not ({env_out.step_status.shape}) {env_out.step_status}"
+        if not torch.all(need_update == need_update[:, [0]]):
+            # ActorBuffer may concatenate the tail of one unroll with the
+            # next when env_n is not divisible by actor_batch_size. Preserve
+            # each stream's real-observation clock and cached initial state.
+            if not self.dynamic_search or env_out.real_states.shape[0] != T:
+                raise ValueError("mixed real-state clocks require full dynamic frames")
+            clocks, assignments = torch.unique(
+                need_update.T, dim=0, return_inverse=True
+            )
+            groups, pre_parts, encoded_parts, state_parts, reg_parts = [], [], [], [], []
+            for group in range(clocks.shape[0]):
+                columns = torch.nonzero(assignments == group, as_tuple=False).flatten()
+                groups.append(columns)
+                fields = {}
+                for name in ("step_status", "real_states", "real_transition", "search_state_reset"):
+                    value = getattr(env_out, name, None)
+                    if value is not None:
+                        fields[name] = value[:, columns]
+                result = self.compute_encoded_real_state(
+                    env_out._replace(**fields),
+                    tuple(value[columns] for value in core_state),
+                    rnn_done[:, columns],
+                )
+                pre, encoded, state, reg = result
+                pre_parts.append(pre.reshape(T, len(columns), *pre.shape[1:]))
+                encoded_parts.append(encoded.reshape(T, len(columns), *encoded.shape[1:]))
+                state_parts.append(state)
+                reg_parts.append(reg if torch.is_tensor(reg) else pre.new_zeros(T, len(columns)))
+            order = torch.argsort(torch.cat(groups))
+            pre = torch.cat(pre_parts, dim=1)[:, order].flatten(0, 1)
+            encoded = torch.cat(encoded_parts, dim=1)[:, order].flatten(0, 1)
+            state = (tuple(torch.cat([part[i] for part in state_parts], dim=0)[order]
+                           for i in range(len(state_parts[0])))
+                     if self.real_state_rnn else None)
+            reg = torch.cat(reg_parts, dim=1)[:, order]
+            return pre, encoded, state, reg
 
         need_update = need_update[:, 0] # shape (T,)
         if torch.all(~need_update):

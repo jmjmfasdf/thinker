@@ -1,8 +1,8 @@
 {
-  "updated_at": "2026-11-26T01:38:04.349559+00:00",
+  "updated_at": "2026-11-27T10:38:30.071481+00:00",
   "started_at": "2026-11-19T04:01:56.253910+00:00",
   "pid": 3189779,
-  "state": "RUNNING",
+  "state": "PAUSED_BY_USER",
   "groups": {
     "raw_bold": {
       "files": 160,
@@ -29,5 +29,28 @@
       "available_bytes": 0
     }
   },
-  "verification": "git-annex validates payload checksums; these progress counts count complete files, not partial transfers."
+  "verification": "git-annex validates payload checksums; these progress counts count complete files, not partial transfers.",
+  "stopped_at": "2026-11-27T10:38:30.071481+00:00",
+  "stop_reason": "User requested transfer stop before switching repository branch; partial files retained.",
+  "stopped_pids": [
+    3189779,
+    3341764,
+    3341847,
+    3341848,
+    3341849,
+    3341850,
+    3341851,
+    3341852,
+    3341863,
+    3610323,
+    3610365,
+    3610366,
+    3610367,
+    3610368,
+    3610369,
+    3610370,
+    3610376
+  ],
+  "partial_files": 6,
+  "partial_bytes": 2563723264
 }
