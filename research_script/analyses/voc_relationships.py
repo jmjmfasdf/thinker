@@ -306,9 +306,12 @@ def equal_runs(frame, keys, values):
     return z.groupby(['subject',*keys],dropna=False)[values].mean().reset_index()
 
 
-def render(root,tables):
+def render(root,tables,*,number=None):
     """All plots consume saved tables only; no extraction or model fit."""
     import matplotlib.pyplot as plt
+    from analyses import policy_figures, revision_figures as revision
+    revision_theme = revision.TABLE in tables
+    selected = revision.selected_rows(tables[revision.TABLE]) if revision_theme else {}
     out=Path(root)/'figures';out.mkdir(parents=True,exist_ok=True)
     def save(fig,name):
         fig.tight_layout()
@@ -317,39 +320,48 @@ def render(root,tables):
     with render_style():
         frame=tables.get('voc_distributions',empty())
         if len(frame):
-            for metric,part in frame.groupby('metric'):
-                p=equal_runs(part,['quantile'],['value']);g=p.groupby('quantile').value.mean()
-                fig,ax=plt.subplots(figsize=(10,7))
-                for _,r in p.groupby('subject'):ax.plot(r['quantile'],r.value,alpha=.4)
-                ax.plot(g.index,g.values,color='black',lw=3)
-                ax.set(xlabel='Within-run quantile (equal run weighting)',ylabel=LABELS.get(metric,metric.replace('_',' ')))
-                save(fig,'voc_distribution_'+metric)
+            panels = (
+                ('q_continue_ema', 'Continue value (EMA)'),
+                ('q_stop_ema', 'Stop value (EMA)'),
+                ('voc_ema', 'Pre-choice EMA VoC'),
+                ('budget', 'Computations per action'),
+                ('computation_cost', 'Configured computation cost'),
+                ('online_ema_gap', 'Online VoC − EMA VoC'),
+            )
+            participant_curves = equal_runs(frame, ['metric', 'quantile'], ['value'])
+            fig, axes = plt.subplots(2, 3, figsize=(22, 12), sharex=True)
+            for ax, (metric, label) in zip(axes.flat, panels):
+                part = participant_curves.loc[participant_curves.metric.eq(metric)]
+                ax.set_ylabel(label)
+                if part.empty:
+                    continue
+                if part.subject.nunique() > 1:
+                    for _, curve in part.groupby('subject'):
+                        ax.plot(curve['quantile'], curve.value, color='#7592ab', alpha=.55, lw=1.5)
+                average = part.groupby('quantile').value.mean()
+                ax.plot(average.index, average.values, color='black', lw=3)
+                if metric == 'budget' and part.value.min() >= 1:
+                    ax.set_ylim(bottom=1)
+            fig.supxlabel('Within-run quantile')
+            save(fig, 'voc_distributions')
         frame=tables.get('voc_computation_curves',empty())
         if len(frame):
-            for metric in ('value','endpoint_voc','policy_js_step'):
+            # k=0 is the pre-search readout; the first completed computation is k=1.
+            frame=frame.loc[frame.k >= 1]
+        if len(frame):
+            support=frame.groupby('k').n.sum()
+            last=int(support.index.max())
+            ticks=range(1,last+1,max(1,int(np.ceil((last-1)/8))))
+            for metric in (('endpoint_voc',) if revision_theme else ('value','endpoint_voc')):
                 p=equal_runs(frame,['k'],[metric]);g=p.groupby('k')[metric].mean()
-                support=frame.groupby('k').n.sum()
                 fig,axs=plt.subplots(2,1,figsize=(11,10),sharex=True,gridspec_kw={'height_ratios':[3,1]})
-                for _,r in p.groupby('subject'):axs[0].plot(r.k,r[metric],alpha=.4)
-                axs[0].plot(g.index,g.values,color='black',lw=3)
+                for _,r in p.groupby('subject'):
+                    axs[0].plot(r.k,r[metric],alpha=.4,marker='o' if len(r)==1 else None)
+                axs[0].plot(g.index,g.values,color='black',lw=3,marker='o' if len(g)==1 else None)
                 axs[0].set_ylabel(LABELS.get(metric,metric.replace('_',' ')))
-                axs[1].plot(support.index,support.values,'o-');axs[1].set(xlabel='k (conditional on reaching k)',ylabel='N')
+                axs[1].plot(support.index,support.values,'o-')
+                axs[1].set(xticks=ticks,xlim=(1,max(1.5,last+.25)),xlabel='k (conditional on reaching k)',ylabel='N')
                 save(fig,'voc_computation_'+metric)
-        frame=tables.get('voc_human_fit',empty())
-        if len(frame):
-            p=equal_runs(frame,['termination'],['value']);order=sorted(p.termination.unique())
-            fig,ax=plt.subplots(figsize=(11,7))
-            for subject,r in p.groupby('subject'):
-                ax.plot(range(len(order)),r.set_index('termination').value.reindex(order),'o-',label=f'sub{int(subject):03d}')
-            ax.axhline(0,color='gray');ax.set(xticks=range(len(order)),xticklabels=order,ylabel=LABELS['human_logp_change']);ax.legend()
-            save(fig,'voc_human_fit_change')
-        frame=tables.get('voc_stopping_by_k',empty())
-        if len(frame):
-            p=equal_runs(frame,['k'],['continuation','gate']);g=p.groupby('k')[['continuation','gate']].mean()
-            fig,ax=plt.subplots(figsize=(11,7))
-            ax.plot(g.index,1-g.continuation,'o-',label='Observed free STOP')
-            ax.plot(g.index,1-g.gate,'--',label='Gate P(STOP)');ax.set(xlabel='k (cap is not a STOP)',ylabel='Conditional STOP probability');ax.legend()
-            save(fig,'voc_stopping_hazard')
         frame=tables.get('voc_window_comparisons',empty())
         if len(frame):
             use=frame.loc[frame.representation.eq('heads') & frame.sampling.eq('nonoverlap') & frame.target.eq('human_switch')]
@@ -373,26 +385,63 @@ def render(root,tables):
             frame=frame.copy()
             frame['condition']=frame['condition'].fillna('observed') if 'condition' in frame else 'observed'
             for (x,metric,condition),part in frame.groupby(['x_metric','metric','condition']):
+                if condition == 'observed' and (
+                    (x == 'probability' and metric == 'continued') or
+                    (x in ('voc_ema', 'voc_online') and metric in ('q_continue_ema', 'q_stop_ema'))
+                ):
+                    continue
+                name = f'voc_relation_{x}_{metric}_{condition}'
+                if policy_figures.TABLE in tables and not policy_figures.selected_panels(tables, name):
+                    continue
+                label = condition.replace('_',' ')
+                if revision_theme:
+                    row = selected.get(('relation', condition, x, metric))
+                    if row is None:
+                        continue
+                    label += (f'\nGroup sign: {max(row.positive, row.negative)}/{row.n_subjects}'
+                              f'\np = {row.p_sign:.4g}, Holm p = {row.p_holm:.3g}')
                 p=equal_runs(part,['bin'],['x','value'])
                 g=p.groupby('bin')[['x','value']].mean()
                 fig,ax=plt.subplots(figsize=(10,7))
                 for _,q in p.groupby('subject'):ax.plot(q.x,q.value,alpha=.35,lw=1.5)
-                ax.plot(g.x,g.value,'o-',color='#215d83',lw=3,label=condition.replace('_',' '));ax.legend()
-                ax.set(xlabel=LABELS.get(x,x.replace('_',' ')),ylabel=LABELS.get(metric,metric.replace('_',' ')))
-                save(fig,'voc_relation_'+x+'_'+metric+'_'+condition)
+                ax.plot(g.x,g.value,'o-',color='#215d83',lw=3,label=label);ax.legend()
+                ylabel = {'continued': 'CONTINUE rate', 'probability': 'Gate probability'}.get(
+                    metric, LABELS.get(metric, metric.replace('_', ' ')))
+                ax.set(xlabel=LABELS.get(x,x.replace('_',' ')),ylabel=ylabel)
+                save(fig,name)
         frame=tables.get('voc_relationship_effects',empty())
         if len(frame):
-            for (family,predictor),part in frame.loc[(frame.hac_lag==PRIMARY_LAG)&frame.status.eq('ok')].groupby(['family','predictor']):
+            primary = revision.effect_p_values(frame) if revision_theme else frame.loc[(frame.hac_lag==PRIMARY_LAG)&frame.status.eq('ok')]
+            for (family,predictor),part in primary.groupby(['family','predictor']):
+                if revision_theme:
+                    condition = family.removeprefix('pre_voc_next_revision_')
+                    part = part.loc[part.target.map(lambda y: ('effect', condition, predictor, y) in selected)]
+                    if part.empty:
+                        continue
                 labels=[f"sub{int(r.subject):03d}: {r.target}" for r in part.itertuples()]
+                xlabel = 'Standardized association (95% HAC interval)'
+                if revision_theme:
+                    labels = [f'{label}  {revision.stars(p)}' for label,p in zip(labels,part.p_holm)]
+                    xlabel = 'Standardized coefficient (95% HAC CI)\nParticipant stars: Holm-adjusted'
                 fig,ax=plt.subplots(figsize=(13,max(6,.65*len(part))))
                 ax.errorbar(part['mean'],np.arange(len(part)),xerr=1.96*part.se,fmt='o',capsize=4)
                 ax.axvline(0,color='gray',lw=1);ax.set(yticks=np.arange(len(part)),yticklabels=labels,
-                    xlabel='Standardized association (95% HAC interval)')
+                    xlabel=xlabel)
                 save(fig,'voc_effect_'+family+'_'+predictor)
+        frame=tables.get('voc_human_fit',empty())
+        if number == '08' and len(frame):
+            p=equal_runs(frame,['termination'],['value']);order=sorted(p.termination.unique())
+            fig,ax=plt.subplots(figsize=(11,7))
+            for subject,r in p.groupby('subject'):
+                ax.plot(range(len(order)),r.set_index('termination').value.reindex(order),'o-',label=f'sub{int(subject):03d}')
+            ax.axhline(0,color='gray');ax.set(xticks=range(len(order)),xticklabels=order,ylabel=LABELS['human_logp_change']);ax.legend()
+            save(fig,'voc_human_fit_change')
         for name,category in [('voc_readout_gains','reference'),('voc_early_budget_gains','model')]:
             frame=tables.get(name,empty())
             if frame.empty:continue
             for target,part in frame.groupby('target') if 'target' in frame else [('budget',frame)]:
+                if number == '07' and name == 'voc_readout_gains' and target in ('exact_action', 'switch'):
+                    continue
                 p=equal_runs(part,[category],['value']);order=sorted(p[category].unique())
                 fig,ax=plt.subplots(figsize=(12,7))
                 for subject,g in p.groupby('subject'):
@@ -401,24 +450,3 @@ def render(root,tables):
                     ylabel='Full minus comparator log score' if name=='voc_readout_gains' else 'Reduction in budget prediction MSE')
                 ax.tick_params(axis='x',rotation=20);ax.legend()
                 save(fig,name+'_'+str(target))
-        ep=tables.get('voc_example_endpoints',empty());choice=tables.get('voc_example_choices',empty())
-        if len(ep):
-            for idx,(_,g) in enumerate(ep.groupby(KEYS)):
-                c=choice.loc[choice.episode.eq(g.episode.iloc[0])&choice.decision.eq(g.decision.iloc[0])&choice.subject.eq(g.subject.iloc[0])]
-                fig,axs=plt.subplots(6,1,figsize=(13,25),sharex=True)
-                axs[0].plot(c.k,c.q_continue_ema,'o-',label='Q(C)');axs[0].plot(c.k,c.q_stop_ema,'o-',label='Q(S)');axs[0].legend();axs[0].set_ylabel('Native EMA Q')
-                axs[1].plot(g.k,g.endpoint_voc,'o-',label='Common readout');axs[1].scatter(c.k,c.voc_ema,marker='x',label='Native pre-choice');axs[1].axhline(0,color='gray');axs[1].set_ylabel('VoC');axs[1].legend()
-                axs[2].plot(g.k,g.value,'o-');axs[2].set_ylabel('Task value')
-                for column in [col for col in g if col.startswith('root_q_')]:
-                    if g[column].notna().any():axs[3].plot(g.k,g[column],label='Action '+column.rsplit('_',1)[1])
-                axs[3].set_ylabel('Visited root Q')
-                if axs[3].lines:axs[3].legend(ncol=3)
-                axs[4].plot(g.k,g.policy_js_step,'o-');axs[4].set_ylabel('Policy JS distance per step')
-                axs[5].plot(c.k,c.probability,'o-',label='Gate P(C)');axs[5].scatter(c.k,c.continued,marker='x',s=100,label='Actual choice')
-                forced=c.loc[~c.voluntary.astype(bool)]
-                if len(forced):axs[5].scatter(forced.k,forced.continued,marker='s',s=160,facecolors='none',edgecolors='black',label='Forced minimum')
-                reset=c.loc[c.accepted_control.eq(1)]
-                if len(reset):axs[5].scatter(reset.k,reset.continued,marker='v',s=100,label='RESET + CONTINUE')
-                if g.termination.iloc[0]=='cap':axs[5].axvline(g.k.max(),ls=':',color='black',label='Cap (no STOP)')
-                axs[5].set(xlabel='Imagination index k',ylabel='CONTINUE',ylim=(-.1,1.1));axs[5].legend(ncol=2)
-                save(fig,f'voc_trajectory_{idx:02d}_{g.termination.iloc[0]}')

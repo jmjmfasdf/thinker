@@ -30,6 +30,25 @@ def read(path):
     return json.loads(Path(path).read_text())
 
 
+def capture_planning_settings(episodes, required=False):
+    """Return the planning values actually used to replay this checkpoint."""
+    metadata = [episode.get('metadata', {}) for episode in episodes]
+    if not required and not any('planning_meta' in row for row in metadata):
+        return {}
+    states = [row.get('planning_meta') for row in metadata]
+    if not states or not all(isinstance(state, dict) for state in states):
+        raise ValueError('Missing planning_meta for a fitted capture')
+    state = states[0]
+    if any(other != state for other in states):
+        raise ValueError('Inconsistent planning_meta across capture episodes')
+    gamma, cost = state['gamma'], state['think_cost']
+    if not (0 < gamma < 1 and np.isfinite(cost) and cost >= 0):
+        raise ValueError('Invalid captured planning values')
+    if any(row.get('effective_think_cost') != cost for row in metadata):
+        raise ValueError('Captured think_cost disagrees with effective_think_cost')
+    return {'discounting': gamma, 'think_cost': cost}
+
+
 def capture_metadata(input_root, subject, game):
     root = Path(input_root)/f'sub{subject:03d}'/game
     if not (root/'COMPLETED.json').is_file():
@@ -114,7 +133,9 @@ def prepare_native(args, subject, game):
     meta = capture_metadata(args.input_root, subject, game)
     root = Path(args.outputs_root)/'00'/f'sub{subject:03d}'/game
     identity = dict(dataset=meta['dataset'], subject=subject, game=game, manifest_sha256=meta['manifest_sha256'])
-    sig = signature(dict(version=VERSION, code=sha(__file__), sampling=sha(sampling.__file__), manifest=meta['manifest_sha256']))
+    extractor = Path(__file__).resolve().parents[1]/'analyses/replay_themes.py'
+    sig = signature(dict(version=VERSION, code=sha(__file__), sampling=sha(sampling.__file__),
+                         extractor=sha(extractor), manifest=meta['manifest_sha256']))
     with ResultStore(root, identity, resume=True) as store:
         preparation = None
         with store.stage('prepare', sig) as stage:

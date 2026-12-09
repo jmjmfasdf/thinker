@@ -70,14 +70,14 @@ def _captured_actor_head(metadata, num_actions):
     """Load the matching head and its pickled buffer from the owning capture."""
     import yaml
     from common.native_replay import ActorHeads, frozen_import
-    from common.voc_dynamics import checkpoint_for_capture
+    from common.voc_dynamics import checkpoint_for_capture, checkpoint_runtime
     cp, actor, config = checkpoint_for_capture(metadata)
     cfg = yaml.safe_load(config.read_text())
     if cfg['critic_enc_type'] != 0 or cfg['last_layer_n'] != 0 or cfg['sep_actor_critic']:
         raise ValueError('Same-phase policy analysis requires the captured linear actor head')
     # Checkpoints include a serialized return-stat buffer even though this
     # analysis reads only linear weights. A reused VoC cache has not imported it.
-    frozen_import(Path(actor).parents[4], 'buffer')
+    frozen_import(checkpoint_runtime(actor), 'buffer')
     return ActorHeads(dict(checkpoint=str(cp), config=cfg, num_actions=int(num_actions)))
 
 
@@ -154,8 +154,10 @@ def _rich_policy(args, subject, game, d, e, metadata, qa):
         for qrow in last.itertuples():
             ix=lookup[int(qrow.decision)].Index
             d.loc[ix,'ema_change']=float(qrow.voc_ema-d.loc[ix,'ema_initial'])
+        from .stop1_benefit import attach_episode
+        stop1_quality=attach_episode(d,part,t,head,f,edges,z,position)
         quality.append(dict(episode=episode, decisions=len(part), baseline_max_error=error,
-                            actual_policy_max_error=maximum_policy_error))
+                            actual_policy_max_error=maximum_policy_error,**stop1_quality))
     e['log_search_steps']=np.log1p(e.choice_index)
     e['run_label']=e.episode; e['real_step']=e.decision
     e['margin']=e.M
@@ -316,6 +318,11 @@ def analyze(number,args,subject,game,prepared,workdir):
         tables['next_choice_pairs']=next_choice[['run','episode','session','decision','event','return_update',
             'return_gain','voc_ema','choice_index','next_continue','next_proceed']]
         tables['reconstruction_qa']=pd.DataFrame(quality)
+        from . import stop1_benefit
+        stop1_tables,stop1_qa=stop1_benefit.analyze(d,prepared['metadata'],args)
+        tables.update(stop1_tables)
+        qa['stop1_benefit']=stop1_qa
+        if stop1_tables['stop1_effects'].status.ne('ok').any():qa['status']='PARTIAL_FITS'
         qa.update(decisions=len(d),next_choice_pairs=len(next_choice),
                   policy_readout='same frozen REAL-phase policy at first/final computation endpoints; actual post-STOP REAL policy is separate',
                   endpoint_intervention=False)
@@ -368,6 +375,8 @@ def render(number,root,tables,title):
             path=folder/(name+'.'+ext);fig.savefig(path,dpi=160,bbox_inches='tight');made.append(str(path))
         plt.close(fig)
     if int(number)==6:
+        from . import stop1_benefit
+        made.extend(stop1_benefit.render(root,tables))
         revision=tables.get('policy_revision_run_means',pd.DataFrame())
         if len(revision):
             fig,axes=plt.subplots(1,2,figsize=(10,4))
@@ -377,14 +386,6 @@ def render(number,root,tables,title):
             for ax,label in zip(axes,['Same-phase computation endpoint change','Separate STOP-input/output change']):
                 ax.set(xlabel='Actual computation count',ylabel='Policy JS divergence',title=label)
             fig.suptitle(title);save(fig,'policy_revision')
-        score=tables.get('actor_run_scores',pd.DataFrame())
-        if len(score):
-            fig,ax=plt.subplots(figsize=(6,4))
-            p=score.pivot_table(index='run_label',columns='model',values='cross_entropy')
-            order=['R0_prior','R1_quantity','R2_search']
-            for _,row in p.reindex(columns=order).iterrows():ax.plot(range(3),row,'o-',alpha=.4)
-            ax.set(xticks=range(3),xticklabels=['Prior/context','+ quantity','+ search content'],ylabel='Held-out policy cross entropy',title=title)
-            save(fig,'actor_readout')
     else:
         records=tables.get('temporal_records',pd.DataFrame())
         if len(records):

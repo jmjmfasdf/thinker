@@ -1,6 +1,8 @@
 """Deterministic, resumable publication of numbered research results.
 
-The public unit is ``outputs/NN/subNNN/game`` (or ``outputs/NN/group/game``). The output base may have any directory name.
+The public unit is ``outputs/NN/subNNN/game`` (or ``outputs/NN/group/game``).
+Analyses 04, 05 and 07 also publish cross-game comparisons under ``cross_game``.
+The output base may have any directory name.
 Only figures, reusable numeric tables and two diagnostic logs are published.
 Hashes identify stage contents in ``logs/run.json``; they never name a public
 result directory. Work and locks live below ``outputs/.work``.
@@ -257,7 +259,10 @@ class ResultStore:
     """
     def __init__(self, root, identity, resume=False):
         self.root = Path(root).expanduser().resolve()
-        if (self.root.name not in GAMES or
+        number = self.root.parent.parent.name
+        cross_game = self.root.name == 'cross_game' and (
+            number == '04' or (number in ('05', '07') and self.root.parent.name == 'group'))
+        if ((self.root.name not in GAMES and not cross_game) or
             not (re.fullmatch(r'sub\d{3,}', self.root.parent.name) or self.root.parent.name == 'group') or
             not re.fullmatch(r'\d{2}', self.root.parent.parent.name)):
             raise ValueError('Expected outputs/NN/subNNN/game or outputs/NN/group/game')

@@ -10,9 +10,10 @@ from common import native_replay, voc_dynamics
 
 
 @pytest.mark.parametrize('invalid', [False, True])
-def test_policy_head_uses_owning_frozen_buffer_before_unpickling(tmp_path, monkeypatch, invalid):
+@pytest.mark.parametrize('suffix', ['', 'milestones/10000000'])
+def test_policy_head_uses_owning_frozen_buffer_before_unpickling(tmp_path, monkeypatch, invalid, suffix):
     campaign = tmp_path / 'capture_campaign'
-    folder = campaign / 'checkpoints/run/milestones/10000000'
+    folder = campaign / 'checkpoints/run' / suffix
     folder.mkdir(parents=True)
     actor = folder / 'ckp_actor.tar'
     config = folder / 'config.yaml'

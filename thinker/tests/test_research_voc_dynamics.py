@@ -217,6 +217,40 @@ def test_paper_style_and_no_source_reads(tmp_path,monkeypatch):
     assert len(seen)==3
 
 
+def test_allocation_distributions_share_one_figure_and_keep_equal_subject_weights(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+
+    metrics = ['q_continue_ema', 'q_stop_ema', 'voc_ema', 'budget', 'computation_cost', 'online_ema_gap']
+    distributions = pd.DataFrame([
+        dict(subject=subject, run=run, metric=metric, quantile=q, value=i + value + q)
+        for i, metric in enumerate(metrics)
+        for subject, run, value in [(1, 'a', 1), (1, 'b', 3), (2, 'c', 8)]
+        for q in (0., .5, 1.)
+    ])
+    relations = [('probability', 'continued'), ('initial_voc', 'budget')]
+    relations += [(source, target) for source in ('voc_ema', 'voc_online')
+                  for target in ('q_continue_ema', 'q_stop_ema', 'continued', 'probability')]
+    curves = pd.DataFrame([dict(subject=1, run='a', x_metric=x, metric=y, bin=0, x=.1, value=.2)
+                           for x, y in relations])
+    saved = []
+    def inspect(fig, path, **kwargs):
+        saved.append(Path(path).name)
+        if Path(path).stem == 'voc_distributions':
+            assert len(fig.axes) == 6
+            for i, ax in enumerate(fig.axes):
+                grid = ax.get_subplotspec().get_gridspec()
+                assert (grid.nrows, grid.ncols) == (2, 3)
+                np.testing.assert_allclose(ax.lines[-1].get_xdata(), [0, .5, 1])
+                np.testing.assert_allclose(ax.lines[-1].get_ydata(), i + np.array([5, 5.5, 6]))
+
+    monkeypatch.setattr(Figure, 'savefig', inspect)
+    relationships.render(tmp_path, {'voc_distributions': distributions, 'voc_relationship_curves': curves})
+    expected = {'voc_distributions', 'voc_relation_initial_voc_budget_observed'}
+    expected.update(f'voc_relation_{source}_{target}_observed' for source in ('voc_ema', 'voc_online')
+                    for target in ('continued', 'probability'))
+    assert sorted(saved) == sorted(f'{stem}.{ext}' for stem in expected for ext in ('png', 'pdf'))
+
+
 def test_number_dispatch_preserves_legacy_and_excludes_utility(monkeypatch,tmp_path):
     from common import research_cli as cli
     legacy={'old':pd.DataFrame({'value':[7]})}
@@ -311,18 +345,21 @@ def test_private_cache_reuse_invalidation_and_artifact_integrity(monkeypatch,tmp
 
 
 @pytest.mark.parametrize('failure', [None, 'hash', 'runtime', 'ambiguous'])
-def test_checkpoint_selection_uses_capture_owner_not_duplicate_archive(tmp_path,monkeypatch,failure):
+@pytest.mark.parametrize('step', [None,10000000])
+def test_checkpoint_selection_uses_capture_owner_not_duplicate_archive(tmp_path,monkeypatch,failure,step):
     from analyses import replay_themes
     campaigns=tmp_path/'campaigns';owner=campaigns/'fullframes'
     capture=tmp_path/'capture'
-    cp=owner/'checkpoints/run/milestones/10000000';cp.mkdir(parents=True)
+    cp=owner/'checkpoints/run'
+    if step is not None:cp=cp/'milestones'/str(step)
+    cp.mkdir(parents=True)
     actor=cp/'actor';actor.write_bytes(b'bound actor')
     config=cp/'config';config.write_bytes(b'bound config')
     buffer=owner/'runtime_source/thinker/thinker/buffer.py'
     buffer.parent.mkdir(parents=True);buffer.write_text('# frozen')
     record={'runs':[{'capture':str(capture)}]}
     (owner/'manifest.json').write_text(json.dumps(record))
-    meta={'capture':str(capture),'checkpoint':dict(logical_xpid='run',requested_step=10000000,
+    meta={'capture':str(capture),'checkpoint':dict(logical_xpid='run',requested_step=step,
         actor=dict(name='actor',sha256=native.sha(actor)),config=dict(name='config',sha256=native.sha(config)))}
     def forbidden(*args):raise AssertionError('Must not select an unrelated duplicate checkpoint')
     monkeypatch.setattr(replay_themes,'find_checkpoint',forbidden)
@@ -335,6 +372,7 @@ def test_checkpoint_selection_uses_capture_owner_not_duplicate_archive(tmp_path,
             native.checkpoint_for_capture(meta,campaigns)
     else:
         assert native.checkpoint_for_capture(meta,campaigns)==(cp,actor,config)
+        assert native.checkpoint_runtime(actor)==owner
 
 
 def test_plot_only_change_does_not_invalidate_numeric_analysis(monkeypatch):
@@ -370,3 +408,20 @@ def test_real_capture_sample(game):
     assert len(tables['voc_decisions'])==len(chosen)
     assert qa['episodes'][0]['readout_max_error']<2e-4
     print(game,len(chosen),len(tables['voc_transitions']),qa['episodes'])
+
+
+@pytest.mark.parametrize('number', ['07', '08'])
+def test_behavior_plot_removals_are_scoped_to_07(tmp_path, monkeypatch, number):
+    from matplotlib.figure import Figure
+
+    saved = []
+    monkeypatch.setattr(Figure, 'savefig', lambda fig, path, **kwargs: saved.append(Path(path).stem))
+    tables = {
+        'voc_human_fit': pd.DataFrame([dict(subject=1, run='r', termination='cap', value=.2)]),
+        'voc_readout_gains': pd.DataFrame([
+            dict(subject=1, run='r', target=target, reference='reference', value=.1)
+            for target in ('exact_action', 'switch')]),
+    }
+    relationships.render(tmp_path, tables, number=number)
+    expected = {'voc_human_fit_change', 'voc_readout_gains_switch', 'voc_readout_gains_exact_action'}
+    assert set(saved) == (expected if number == '08' else set())

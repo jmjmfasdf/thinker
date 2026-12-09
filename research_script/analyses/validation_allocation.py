@@ -17,7 +17,8 @@ from scipy.special import expit
 from sklearn.metrics import roc_auc_score
 
 from common.inference import fit_pooled
-from common.research_inputs import sha
+from common.research_inputs import capture_planning_settings, sha
+from analyses import baseline_export
 
 REPO=Path(__file__).resolve().parents[2]
 CONFIG_KEYS=('min_search_steps','max_search_steps','voc_gate_q_temperature','voc_gru_connected',
@@ -47,7 +48,7 @@ COMPARISON_NOTE=('Decision-matched behavioral fit on identical run/source-frame 
                  'Historical Thinker probabilities are not used.')
 COMPARISON_INFERENCE=('Exploratory two-sided exact paired sign-flip test of aggregate accuracy; '
     'Holm correction over all six pairs within each game/figure. Group units are participants; '
-    'individual units are sessions (all runs in a session flip together). Seeds and frames are '
+    'the session sensitivity test flips all runs from a session together. Seeds and frames are '
     'not independent replicates. Requires independent, sign-exchangeable unit differences under '
     'the null. Matching evaluation decisions does not match training or compute budgets and '
     'does not remove training/replay overlap. * p<.05, ** p<.01, *** p<.001; ns otherwise.')
@@ -79,27 +80,23 @@ def comparison_points(tables):
 
 
 def comparison_accuracy_tests(tables, *, unit=None):
-    """Six paired tests; never use decision or seed counts as sample size.
-
-    Individual boxes retain run means, but randomization flips whole sessions.
-    Session contributions are weighted by their run counts so the test's effect
-    remains the difference of the plotted equal-run means, not a new estimator.
-    Explicit unit='episode' instead flips each source run within one participant.
+    """Pair original runs within a participant, or participants for the group statistic.
+    The optional session sensitivity test flips all run differences in a session together.
+    All within-participant effects weight runs equally.
     """
-    if unit not in (None,'episode'):raise ValueError('Unknown comparison inference unit')
-    episode_test=unit=='episode'
+    if unit not in (None,'episode','session'):raise ValueError('Unknown comparison inference unit')
     points,ident=comparison_points(tables)
     if points.empty:return pd.DataFrame()
     wide=points.pivot(index=ident,columns='model',values='accuracy').reindex(columns=COMPARISON_MODELS)
     if wide.isna().any().any():raise ValueError('Unpaired comparison identities; refusing to drop observations')
-    if episode_test:
-        if ident!='run':raise ValueError('Episode inference requires one participant at a time')
-        clusters=np.asarray(wide.index);unit='episode'
-    elif ident=='subject':clusters=np.asarray(wide.index);unit='participant'
-    else:
+    if ident=='subject' and unit is not None:
+        raise ValueError('Run and session inference require one participant at a time')
+    unit=unit or ('participant' if ident=='subject' else 'episode')
+    clusters=np.asarray(wide.index)
+    if unit=='session':
         sessions=pd.Series(wide.index).str.extract(r'_ses(\d+)_',expand=False)
         if sessions.isna().any():raise ValueError('Comparison runs need session identities for clustered inference')
-        clusters=sessions.to_numpy();unit='session'
+        clusters=sessions.to_numpy()
     n_units=len(np.unique(clusters))
     if n_units>20:raise ValueError('Exact comparison inference supports at most 20 independent units')
     signs=np.asarray(list(product((-1.,1.),repeat=n_units)))
@@ -116,7 +113,7 @@ def comparison_accuracy_tests(tables, *, unit=None):
             p_raw=p,status='ok' if n_units>=2 else 'insufficient_units',
             method='exact paired sign-flip (two-sided)',correction='Holm',family_size=6,
             decision_matched=bool(decision_matched),
-            interpretation=EPISODE_COMPARISON_INFERENCE if episode_test else COMPARISON_INFERENCE))
+            interpretation=EPISODE_COMPARISON_INFERENCE if unit=='episode' else COMPARISON_INFERENCE))
     result=pd.DataFrame(rows);result['p_holm']=np.nan
     valid=result.index[result.p_raw.notna()]
     ordered=result.loc[valid,'p_raw'].sort_values(kind='stable')
@@ -161,7 +158,7 @@ def comparison_episode_tests(tables):
     for subject,subset,points in comparison_subject_panels(tables):
         session=points.run.str.extract(r'_ses(\d+)_',expand=False)
         if session.isna().any():raise ValueError('Episode runs need session identities')
-        for unit,destination in [('episode',episodes),(None,sessions)]:
+        for unit,destination in [('episode',episodes),('session',sessions)]:
             result=comparison_accuracy_tests(subset,unit=unit)
             result['subject']=subject
             if 'game' in subset['baseline_comparison_subject_scores']:
@@ -191,6 +188,7 @@ def _comparison_run(label,subject,game_id):
 
 def baseline_prediction_files(args,subject,game):
     """Explicit prediction input or the audited sibling of action_metrics."""
+    if baseline_export.is_raw_export(args):return baseline_export.prediction_files(args,subject,game)
     root=Path(getattr(args,'baseline_predictions_root',None) or
               Path(args.baseline_root).parent/'full_data_scope_audit/aligned_arrays')
     gid={'enduro':0,'pong':1,'spaceinvaders':2}[game]
@@ -208,32 +206,38 @@ def _matched_comparison(args,subject,game,decisions,official,paths,provenance):
     for path in paths:
         if not path.is_file():raise FileNotFoundError('Missing baseline prediction input: '+str(path))
         provenance.append(dict(role='baseline_prediction_'+path.name,path=str(path.resolve()),sha256=sha(path)))
-    meta=json.loads(paths[1].read_text());qa=json.loads(paths[2].read_text())
     gid={'enduro':0,'pong':1,'spaceinvaders':2}[game]
-    if (qa.get('complete') is not True or subject not in meta.get('subjects',[]) or
-        gid not in meta.get('games',[]) or not set(BASELINE_MODELS).issubset(meta.get('models',[]))):
-        raise ValueError('Baseline prediction manifest/QA does not support requested comparison')
+    nact=baseline_export.ACTION_COUNTS[game]
+    raw_export=baseline_export.is_raw_export(args)
+    if not raw_export:
+        meta=json.loads(paths[1].read_text());qa=json.loads(paths[2].read_text())
+        if (qa.get('complete') is not True or subject not in meta.get('subjects',[]) or
+            gid not in meta.get('games',[]) or not set(BASELINE_MODELS).issubset(meta.get('models',[]))):
+            raise ValueError('Baseline prediction manifest/QA does not support requested comparison')
     keys=['run','source_frame']
-    with np.load(paths[0],allow_pickle=False) as z:
-        names=[_comparison_run(r,subject,gid) for r in z['run_names']]
-        if len(names)!=len(set(names)):raise ValueError('Duplicate baseline run names')
-        ix=z['run'];frames=z['target_index'];action=z['action'];previous=z['previous'];times=z['time']
-        for name,a in [('run',ix),('source frame',frames),('action',action),('previous',previous)]:
-            if a.ndim!=1 or not np.isfinite(a).all() or not np.equal(a,np.floor(a)).all():
-                raise ValueError('Invalid baseline prediction '+name)
-        if (len(ix)==0 or np.any(ix<0) or np.any(ix>=len(names)) or np.any(frames<0) or
-            np.any(action<0) or np.any(action>=6) or np.any(previous<0) or np.any(previous>=6) or
-            times.shape!=ix.shape or not np.isfinite(times).all()):
-            raise ValueError('Invalid baseline prediction index/action/time range')
-        b=pd.DataFrame(dict(run=np.asarray(names)[ix.astype(int)],source_frame=frames.astype(int),
-            human_action=action.astype(int),incumbent_action=previous.astype(int),time=times))
-        for model in BASELINE_MODELS:
-            p=z['p_'+model]
-            if (p.shape!=(len(b),6) or not np.isfinite(p).all() or (p<0).any() or (p>1).any() or
-                not np.allclose(p.sum(1),1,atol=1e-6,rtol=0)):
-                raise ValueError('Invalid archived probabilities: '+model)
-            b[model+'_correct']=(p.argmax(1)==action).astype(int)
-            b[model+'_log_score']=np.log(np.maximum(p[np.arange(len(b)),action.astype(int)],1e-12))
+    if raw_export:
+        b=baseline_export.read_predictions(paths,subject,game,_comparison_run)
+    else:
+        with np.load(paths[0],allow_pickle=False) as z:
+            names=[_comparison_run(r,subject,gid) for r in z['run_names']]
+            if len(names)!=len(set(names)):raise ValueError('Duplicate baseline run names')
+            ix=z['run'];frames=z['target_index'];action=z['action'];previous=z['previous'];times=z['time']
+            for name,a in [('run',ix),('source frame',frames),('action',action),('previous',previous)]:
+                if a.ndim!=1 or not np.isfinite(a).all() or not np.equal(a,np.floor(a)).all():
+                    raise ValueError('Invalid baseline prediction '+name)
+            if (len(ix)==0 or np.any(ix<0) or np.any(ix>=len(names)) or np.any(frames<0) or
+                np.any(action<0) or np.any(action>=nact) or np.any(previous<0) or np.any(previous>=nact) or
+                times.shape!=ix.shape or not np.isfinite(times).all()):
+                raise ValueError('Invalid baseline prediction index/action/time range')
+            b=pd.DataFrame(dict(run=np.asarray(names)[ix.astype(int)],source_frame=frames.astype(int),
+                human_action=action.astype(int),incumbent_action=previous.astype(int),time=times))
+            for model in BASELINE_MODELS:
+                p=z['p_'+model]
+                if (p.shape!=(len(b),nact) or not np.isfinite(p).all() or (p<0).any() or (p>1).any() or
+                    not np.allclose(p.sum(1),1,atol=1e-6,rtol=0)):
+                    raise ValueError('Invalid archived probabilities: '+model)
+                b[model+'_correct']=(p.argmax(1)==action).astype(int)
+                b[model+'_log_score']=np.log(np.maximum(p[np.arange(len(b)),action.astype(int)],1e-12))
     if b.duplicated(keys).any():raise ValueError('Duplicate baseline decision key')
     if set(b.run)!=set(official.run):raise ValueError('Archived/official baseline run coverage differs')
     reproduction=[]
@@ -246,18 +250,27 @@ def _matched_comparison(args,subject,game,decisions,official,paths,provenance):
             raise ValueError('Archived predictions do not reproduce official baseline scores: '+model)
         reproduction.append(dict(model=model,max_accuracy_error=float((r.accuracy-ref.action_accuracy).abs().max()),
                                  max_log_score_error=float((r.log_score-ref.LL).abs().max())))
+    support=baseline_export.scored_support(args,subject,game,b,_comparison_run,provenance) if raw_export else None
     # Check the archived target identity against original behavior, not only two derived tables.
     behavior=Path(getattr(args,'behavior_root',None) or REPO/'behavioral_data_block')
     for run,r in b.groupby('run'):
         s,se,block,g=map(int,re.fullmatch(r'sub(\d+)_ses(\d+)_block(\d+)_game(\d+)',run).groups())
         path=behavior/f'sub-{s:03d}/ses-{se:02d}/sub{s:03d}-ses{se:02d}-block{block}-game{g}.npz'
         provenance.append(dict(role='original_behavior',path=str(path.resolve()),sha256=sha(path)))
+        if raw_export and set(support.loc[support.run.eq(run),'source_sha256'])!={provenance[-1]['sha256']}:
+            raise ValueError('Original behavior/capture source hash mismatch: '+run)
         with np.load(path,allow_pickle=False) as raw:
             a=raw['action'];a=a.argmax(1) if a.ndim==2 else a.reshape(-1)
             t=raw['time'].reshape(-1);f=r.source_frame.to_numpy(int)
             if (np.any(f>=len(a)) or not np.array_equal(a[f],r.human_action) or
                 not np.allclose(t[f],r.time,atol=1e-6,rtol=0)):
                 raise ValueError('Archived baseline targets do not match original behavior: '+run)
+            if raw_export:
+                previous=np.r_[-1,a[:-1]].astype(int)
+                starts=r.groupby('episode_id').source_frame.min().to_numpy(int)
+                previous[starts]=-1
+                if len(r)!=len(a) or not np.array_equal(np.sort(f),np.arange(len(a))) or not np.array_equal(previous[f],r.incumbent_action):
+                    raise ValueError('Full-frame baseline coverage/previous action mismatch: '+run)
     cols=['run','source_frame','time','human_action','incumbent_action','model_correct','log_score']
     d=decisions[cols].copy();d['run']=d.run.map(lambda r:_comparison_run(r,subject,gid))
     if d.duplicated(keys).any():raise ValueError('Duplicate native decision key')
@@ -272,7 +285,14 @@ def _matched_comparison(args,subject,game,decisions,official,paths,provenance):
         not np.allclose(shared.time,shared.time_native,atol=1e-6,rtol=0)):
         raise ValueError('Baseline/native target time or human action mismatch')
     sample_mode=getattr(args,'sample_mode','all')
-    if sample_mode=='all' and len(shared)!=len(b):
+    boundary=pd.DataFrame(columns=keys+['exclusion_reason'])
+    if raw_export:
+        boundary=support.loc[support.exclusion_reason.ne(''),keys+['exclusion_reason']]
+        eligible=support.loc[support.exclusion_reason.eq(''),keys]
+        check=d[keys].merge(eligible,on=keys,how='outer',indicator=True,validate='one_to_one')
+        if check._merge.eq('left_only').any() or (sample_mode=='all' and not check._merge.eq('both').all()):
+            raise ValueError('Native decisions differ from capture-declared scored support')
+    if sample_mode=='all' and len(shared)!=len(b)-len(boundary):
         raise ValueError('Full-order native replay is missing archived baseline evaluation targets')
     shared['dynamic_thinker_correct']=shared.model_correct
     shared['dynamic_thinker_log_score']=shared.log_score
@@ -285,32 +305,44 @@ def _matched_comparison(args,subject,game,decisions,official,paths,provenance):
     alignment=pd.DataFrame({'baseline_decisions':b.groupby('run').size(),'native_decisions':d.groupby('run').size(),
                             'matched_decisions':shared.groupby('run').size()}).reset_index()
     alignment['baseline_excluded']=alignment.baseline_decisions-alignment.matched_decisions
+    alignment['baseline_boundary_excluded']=alignment.run.map(boundary.groupby('run').size()).fillna(0).astype(int)
+    alignment['baseline_sampling_excluded']=alignment.baseline_excluded-alignment.baseline_boundary_excluded
     alignment['native_excluded']=alignment.native_decisions-alignment.matched_decisions
     alignment['decision_matched']=True;alignment['sample_mode']=sample_mode
     saved=shared[keys+['time','human_action','incumbent_action']+
                  [model+'_correct' for model in COMPARISON_MODELS]].copy()
     info=dict(matched_decisions=len(shared),baseline_decisions=len(b),native_decisions=len(d),
         baseline_excluded=len(b)-len(shared),native_excluded=len(d)-len(shared),sample_mode=sample_mode,
+        baseline_boundary_excluded=len(boundary),baseline_sampling_excluded=len(b)-len(boundary)-len(shared),
+        prediction_format='full-frame-csv' if raw_export else 'audited-aligned-npz',
         max_timestamp_error=float((shared.time-shared.time_native).abs().max()),
         action_mismatches=0,previous_action_mismatches=0,baseline_score_reproduction=reproduction,
         original_behavior_targets_verified=True,
-        source_hash_matching='Current behavioral inputs hashed; archived time/action targets verified; historical image hashes unavailable')
-    return pd.concat(score_rows,ignore_index=True),alignment,saved,info
+        source_hash_matching=('Original behavioral inputs match capture source SHA256; all targets and previous actions verified'
+                              if raw_export else 'Current behavioral inputs hashed; archived time/action targets verified; historical image hashes unavailable'))
+    return pd.concat(score_rows,ignore_index=True),alignment,saved,info,boundary
 
 
 def baseline_comparison(args,subject,game,run_scores,decision_scores=None):
     """Recompute all four models on shared frame keys from saved predictions."""
     supplied=getattr(args,'baseline_root',None)
     if supplied is None:return {},{'status':'not_requested'}
-    root=Path(supplied)
-    paths=[root/name for name in ('run_metrics.csv','manifest.json','qa.json')]
+    paths=baseline_export.metric_files(args)
     for path in paths:
         if not path.is_file():raise FileNotFoundError('Missing saved baseline input: '+str(path))
     provenance=[dict(role=path.name,path=str(path.resolve()),sha256=sha(path)) for path in paths]
     manifest=json.loads(paths[1].read_text());audit=json.loads(paths[2].read_text())
     if audit.get('complete') is not True:raise ValueError('Saved baseline QA is not complete')
-    for key in ('duplicate_keys','cross_model_label_history_alignment_mismatches','invalid_probability_rows'):
-        if audit.get(key)!=0:raise ValueError('Saved baseline QA failed or missing: '+key)
+    raw_export=baseline_export.is_raw_export(args)
+    if raw_export:
+        action_audit=json.loads(paths[3].read_text())
+        if (manifest.get('complete') is not True or action_audit.get('complete') is not True or
+            action_audit.get('matches_official_likelihood') is not True or
+            not set(BASELINE_MODELS).issubset(manifest.get('models',[]))):
+            raise ValueError('Incomplete raw baseline export manifest/QA')
+    else:
+        for key in ('duplicate_keys','cross_model_label_history_alignment_mismatches','invalid_probability_rows'):
+            if audit.get(key)!=0:raise ValueError('Saved baseline QA failed or missing: '+key)
     game_id={'enduro':0,'pong':1,'spaceinvaders':2}[game]
     source_table=pd.DataFrame(provenance)
     scope=dict(subject=subject,game=game,decision_matched=True,interpretation=COMPARISON_NOTE)
@@ -329,7 +361,7 @@ def baseline_comparison(args,subject,game,run_scores,decision_scores=None):
         if not np.isfinite(v).all() or not v.eq(np.floor(v)).all():raise ValueError('Invalid baseline '+key)
         frame[key]=v.astype(int)
     frame=frame.loc[frame.subject.eq(subject)&frame.game.eq(game_id)&frame.model.isin(BASELINE_MODELS)].copy()
-    expected_seeds=manifest.get('baseline_seeds',[])
+    expected_seeds=manifest.get('seeds' if raw_export else 'baseline_seeds',[])
     if not expected_seeds or len(expected_seeds)!=len(set(expected_seeds)):
         raise ValueError('Baseline manifest must declare unique baseline seeds')
     if expected_seeds!=[0]:raise ValueError('Audited aligned arrays bind baseline seed 0 only')
@@ -344,7 +376,7 @@ def baseline_comparison(args,subject,game,run_scores,decision_scores=None):
         for seed,r in z.groupby('seed'):
             if set(r.run)!=set(native.run):
                 raise ValueError(f'Baseline/native run coverage differs: {model}, seed {seed}')
-    runs,alignment,matched,alignmentqa=_matched_comparison(args,subject,game,decision_scores,frame,
+    runs,alignment,matched,alignmentqa,boundary=_matched_comparison(args,subject,game,decision_scores,frame,
         baseline_prediction_files(args,subject,game),provenance)
     for key in ('accuracy','log_score','n_decisions'):
         runs[key]=pd.to_numeric(runs[key],errors='raise')
@@ -368,8 +400,11 @@ def baseline_comparison(args,subject,game,run_scores,decision_scores=None):
     tables={'baseline_comparison_run_scores':runs,'baseline_comparison_subject_scores':participants,
             'baseline_comparison_coverage':coverage,'baseline_comparison_sources':pd.DataFrame(provenance),
             'baseline_comparison_alignment':alignment,'baseline_comparison_decisions':matched}
+    if raw_export:
+        tables['baseline_comparison_boundary_exclusions']=boundary.assign(subject=subject,game=game)
     tables['baseline_comparison_accuracy_tests']=comparison_accuracy_tests(tables)
-    qa['accuracy_inference']=COMPARISON_INFERENCE
+    tables['baseline_comparison_session_accuracy_tests']=comparison_accuracy_tests(tables,unit='session')
+    qa['accuracy_inference']=EPISODE_COMPARISON_INFERENCE
     return tables,qa
 
 
@@ -422,6 +457,7 @@ def _metadata(prepared):
             original=yaml.safe_load(candidate.read_text())
             cfg.update({k:original[k] for k in CONFIG_KEYS if k in original})
             break
+    cfg.update(capture_planning_settings(m.get('episodes', [])))
     return m,cp,cfg
 
 
@@ -601,14 +637,25 @@ def _mean(d,keys,values):
     return per.groupby(keys,dropna=False)[values].mean().reset_index() if keys else per[values].mean().to_frame().T
 
 
-def _draw_comparison_accuracy(ax,points,ident,tests,expected_unit,limits):
+def _plot_budget_histogram(ax, probabilities, *, width=.8, **bar_options):
+    """Center each bar on its computation count, starting with the full bar at one."""
+    positive = probabilities.loc[probabilities.index >= 1]
+    last = int(positive.index.max()) if not positive.empty else 1
+    ax.bar(positive.index, positive, width=width, **bar_options)
+    ax.set_xticks([1, *range(5, last + 1, 5)])
+    gap = 1 - width
+    ax.set_xlim(1 - width / 2 - gap, last + width / 2)
+
+
+def _draw_comparison_accuracy(ax,points,ident,tests,limits):
     """One accuracy panel with paired points, a visible axis break and saved tests."""
     from matplotlib.transforms import ScaledTranslation
     expected=set(combinations(COMPARISON_MODELS,2))
     if len(tests)!=6 or set(zip(tests.model_a,tests.model_b))!=expected:
         raise ValueError('Missing six saved accuracy tests; rerun 02 analysis before render-only')
-    if not tests.unit.eq(expected_unit).all():raise ValueError('Wrong inference unit for comparison figure')
-    if not tests.n_pairs.eq(points[ident].nunique()).all():
+    if not tests.unit.eq('episode').all():
+        raise ValueError('Figure requires saved run-level tests; rerun 02 analysis before render-only')
+    if not tests[['n_pairs','n_units']].eq(points[ident].nunique()).all().all():
         raise ValueError('Saved accuracy tests do not match the plotted paired units')
     colors=['#8c9ca8','#4c91b1','#dfad5c','#b05370']
     identities=sorted(points[ident].unique());offsets=dict(zip(identities,np.linspace(-.13,.13,len(identities))))
@@ -632,8 +679,8 @@ def _draw_comparison_accuracy(ax,points,ident,tests,expected_unit,limits):
         for center in (.045,.065):
             ax.plot(x,center+.006*np.sin(np.linspace(-np.pi,np.pi,len(x))),transform=ax.transAxes,
                     color='black',lw=1.6,clip_on=False,zorder=6,gid='y-axis-break')
-    pairs=sorted(tests.itertuples(),key=lambda r:(COMPARISON_MODELS.index(r.model_b)-COMPARISON_MODELS.index(r.model_a),
-                                                COMPARISON_MODELS.index(r.model_a)))
+    displayed=tests.loc[tests.model_a.eq('dynamic_thinker') | tests.model_b.eq('dynamic_thinker')]
+    pairs=sorted(displayed.itertuples(),key=lambda r:COMPARISON_MODELS.index(r.model_b)-COMPARISON_MODELS.index(r.model_a))
     for level,row in enumerate(pairs):
         left=COMPARISON_MODELS.index(row.model_a);right=COMPARISON_MODELS.index(row.model_b)
         # Fixed point spacing remains legible after tight_layout shrinks an axis.
@@ -646,7 +693,7 @@ def _draw_comparison_accuracy(ax,points,ident,tests,expected_unit,limits):
 
 
 def _plot_baseline_comparison(tables,title,save):
-    """Group: participant panels with episode tests; individual: session tests."""
+    """Show the same paired source-run inference on every participant panel."""
     import matplotlib.pyplot as plt
     from matplotlib.transforms import ScaledTranslation
     points,ident=comparison_points(tables)
@@ -669,11 +716,10 @@ def _plot_baseline_comparison(tables,title,save):
     fig,axes=plt.subplots(rows,columns,figsize=(12*columns,8.5*rows),squeeze=False)
     for ax,(subject,_,points) in zip(axes.flat,panels):
         selected=tests if subject is None else tests.loc[tests.subject.eq(subject)]
-        _draw_comparison_accuracy(ax,points,'run',selected,
-                                 'session' if subject is None else 'episode',(lo,hi))
+        _draw_comparison_accuracy(ax,points,'run',selected,(lo,hi))
         if subject is not None:
             # Participant identifier, not a figure title or explanatory footer.
-            transform=ax.transAxes+ScaledTranslation(0,196/72,fig.dpi_scale_trans)
+            transform=ax.transAxes+ScaledTranslation(0,106/72,fig.dpi_scale_trans)
             ax.text(0.,1.,f'sub{int(subject):03d}',transform=transform,
                     ha='left',va='bottom',fontsize=26,fontweight='bold',gid='participant-label')
     for ax in list(axes.flat)[len(panels):]:fig.delaxes(ax)
@@ -694,77 +740,50 @@ def render(number,root,tables,title,arrays=None):
         plt.close(fig)
     if int(number)==2:
         _plot_baseline_comparison(tables,title,save)
-        d=tables.get('run_scores',pd.DataFrame())
-        if len(d):
-            fig,axes=plt.subplots(1,2,figsize=(10,4))
-            for ax,metric,label in [(axes[0],'accuracy','Final REAL human-action accuracy'),(axes[1],'log_score','Human action log likelihood')]:
-                z=_mean(d,['population'],[metric]).set_index('population').reindex(['all','persist','switch'])
-                ax.bar(range(3),z[metric],color=['#5b7182','#2780a3','#d68b40']);ax.set(xticks=range(3),xticklabels=['All','Persist','Switch'],ylabel=label)
-            save(fig,'human_action_validation')
-        d=tables.get('training_curves',pd.DataFrame())
-        if len(d):
-            families={'world_model_learning':['model/policy_loss','model/vs_loss','model/rs_loss','model/img_loss'],
-                'actor_learning':['actor/bc_loss','actor/pg_loss','actor/baseline_loss','actor/voc_q_loss'],
-                'training_allocation':['mean_budget','search/mean_steps','search/forced_stop_rate','search/learned_stop_rate'],
-                'recorded_training_return':['rmean_episode_return']}
-            for name,metrics in families.items():
-                metrics=[m for m in metrics if d.metric.eq(m).any()]
-                if not metrics:continue
-                fig,axes=plt.subplots(1,len(metrics),figsize=(max(6,3.7*len(metrics)),3.5),squeeze=False)
-                for ax,metric in zip(axes.flat,metrics):
-                    part=d.loc[d.metric.eq(metric)].copy();part['bin']=(part.real_step//50000).astype(int)
-                    for sub,r in part.groupby('subject'):
-                        z=r.groupby('bin')[['real_step','value']].mean();ax.plot(z.real_step/1e6,z.value,label=f'sub{int(sub):03d}')
-                    ax.set(ylabel=metric,xlabel='Training environment actions (M)');ax.legend(fontsize=7,frameon=False)
-                save(fig,name)
+        training = tables.get('training_curves', pd.DataFrame())
+        if not training.empty:
+            returns = training.loc[training.metric.eq('rmean_episode_return')]
+            if not returns.empty:
+                returns = returns.assign(bin=(returns.real_step // 50000).astype(int))
+                fig, ax = plt.subplots(figsize=(6, 3.5))
+                for subject, rows in returns.groupby('subject'):
+                    curve = rows.groupby('bin')[['real_step', 'value']].mean()
+                    ax.plot(curve.real_step / 1e6, curve.value, label=f'sub{int(subject):03d}')
+                ax.set(ylabel='Mean episode return', xlabel='Training actions (M)')
+                ax.legend(fontsize=7, frameon=False)
+                save(fig, 'recorded_training_return')
     elif int(number)==3:
         d=tables.get('budget_distribution',pd.DataFrame())
         if len(d):
-            z=_mean(d,['budget'],['probability']);fig,ax=plt.subplots(figsize=(8,4));ax.bar(z.budget,z.probability,color='#2780a3')
-            ax.set(xlabel='Imagination computations',ylabel='Fraction of decisions (equal run/subject weight)');save(fig,'planning_budget_histogram')
+            z = _mean(d, ['budget'], ['probability']).set_index('budget')
+            fig, ax = plt.subplots(figsize=(9, 7))
+            _plot_budget_histogram(ax, z.probability, color='#2780a3')
+            ax.set(xlabel='Computations per action', ylabel='Fraction of decisions')
+            save(fig, 'planning_budget_histogram')
         cal=tables.get('gate_calibration',pd.DataFrame());sign=tables.get('sign_conditioned_continuation',pd.DataFrame())
         if len(cal) and len(sign):
             fig,axes=plt.subplots(1,3,figsize=(12,4));z=_mean(cal,['bin'],['probability','actual'])
-            axes[0].plot(z.probability,z.actual,'o-');axes[0].plot([0,1],[0,1],'--',color='gray');axes[0].set(xlim=(0,1),ylim=(0,1),xlabel='Recorded continue probability',ylabel='Actual continuation',title='Voluntary execution')
+            axes[0].plot(z.probability,z.actual,'o-');axes[0].plot([0,1],[0,1],'--',color='gray');axes[0].set(xlim=(0,1),ylim=(0,1),xlabel='Gate probability',ylabel='CONTINUE rate',title='Voluntary execution')
             for ax,source in zip(axes[1:],['ema','online']):
                 z=_mean(sign.loc[sign.source.eq(source)],['sign'],['probability','actual']).set_index('sign').reindex(['negative','positive'])
                 ax.bar(np.arange(2)-.16,z.probability,.3,label='Gate probability',color='#2780a3');ax.bar(np.arange(2)+.16,z.actual,.3,label='Actual continue',color='#d68b40')
-                ax.set(xticks=[0,1],xticklabels=['VoC < 0','VoC > 0'],ylim=(0,1),ylabel=source.upper()+' continuation probability');ax.legend(fontsize=8)
+                ax.set(xticks=[0,1],xticklabels=['< 0','> 0'],xlabel=source.upper()+' VoC',ylim=(0,1),ylabel='P(CONTINUE)');ax.legend(fontsize=8)
             save(fig,'voc_and_actual_continuation')
-        d=tables.get('state_budget',pd.DataFrame())
-        if len(d):
-            metrics=list(d.metric.unique());fig,axes=plt.subplots(1,len(metrics),figsize=(3.6*len(metrics),3.5),squeeze=False)
-            for ax,metric in zip(axes.flat,metrics):
-                z=_mean(d[d.metric.eq(metric)],['bin'],['budget']);ax.plot((z.bin+.5)/10,z.budget,'o-');ax.set(xlabel=metric+' percentile within run',ylabel='Mean imagination count')
-            save(fig,'state_dependent_budget')
-        for key,x,label in [('continuation_by_search_step','search_steps','Completed imagination computations'),('continuation_by_depth','depth','Current search-tree depth')]:
-            d=tables.get(key,pd.DataFrame())
-            if not len(d):continue
-            z=_mean(d,[x],['probability','actual']);fig,ax=plt.subplots(figsize=(7,4));ax.plot(z[x],z.probability,'o-',label='Gate probability');ax.plot(z[x],z.actual,'x--',label='Actual continuation');ax.set(xlabel=label,ylabel='Voluntary continue probability',ylim=(0,1));ax.legend();save(fig,key)
+        steps = tables.get('continuation_by_search_step', pd.DataFrame())
+        if not steps.empty:
+            z = _mean(steps, ['search_steps'], ['probability', 'actual'])
+            fig, ax = plt.subplots(figsize=(7, 4))
+            ax.plot(z.search_steps, z.probability, 'o-', label='Gate probability')
+            ax.plot(z.search_steps, z.actual, 'x--', label='Actual continuation')
+            ax.set(xlabel='Completed computations', ylabel='P(CONTINUE)', ylim=(0, 1))
+            ax.legend()
+            save(fig, 'continuation_by_search_step')
         d=tables.get('voc_continuation',pd.DataFrame())
         if len(d):
             fig,axes=plt.subplots(1,2,figsize=(10,4))
             for ax,source in zip(axes,['ema','online']):
-                z=_mean(d[d.source.eq(source)],['bin'],['voc','probability','actual']);ax.plot(z.voc,z.probability,'o-',label='Gate probability');ax.plot(z.voc,z.actual,'x--',label='Actual continuation');ax.axvline(0,color='gray',lw=.7);ax.set(xlabel=source.upper()+' VoC',ylabel='Continue probability',ylim=(0,1));ax.legend()
+                z=_mean(d[d.source.eq(source)],['bin'],['voc','probability','actual']);ax.plot(z.voc,z.probability,'o-',label='Gate probability');ax.plot(z.voc,z.actual,'x--',label='Actual continuation');ax.axvline(0,color='gray',lw=.7);ax.set(xlabel=source.upper()+' VoC',ylabel='P(CONTINUE)',ylim=(0,1));ax.legend()
             save(fig,'voc_continuation_curve')
-        d=tables.get('task_state_curves',pd.DataFrame())
-        if len(d):
-            metrics=list(d.metric.unique())
-            for target,label in [('budget','Mean imagination count'),('voc','Initial EMA VoC')]:
-                fig,axes=plt.subplots(2,3,figsize=(12,7),squeeze=False)
-                for ax,metric in zip(axes.flat,metrics):
-                    z=_mean(d.loc[d.metric.eq(metric)],['bin'],[target]);ax.plot((z.bin+.5)/10,z[target],'o-')
-                    ax.set(xlabel=metric+' percentile within run',ylabel=label)
-                for ax in list(axes.flat)[len(metrics):]:ax.set_visible(False)
-                save(fig,'task_state_'+target)
-        d=tables.get('observational_gramian',pd.DataFrame())
-        if len(d):
-            fig,axes=plt.subplots(1,3,figsize=(10,3.6))
-            for ax,metric in zip(axes,['trace','largest_eigenvalue','effective_rank']):
-                per_run=d.groupby(['subject','run'])[metric].mean().reset_index()
-                per_subject=per_run.groupby('subject')[metric].mean()
-                ax.scatter(np.arange(len(per_subject)),per_subject,color='#2780a3');ax.set(xticks=np.arange(len(per_subject)),xticklabels=[f'sub{int(x):03d}' for x in per_subject.index],ylabel=metric,title='Observed action geometry')
-            save(fig,'observational_ram_geometry')
     else:raise ValueError('Only 02/03 can be rendered by validation_allocation')
     return out
 

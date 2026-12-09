@@ -205,11 +205,6 @@ def render(number,root,tables,title):
             s=_equal_subject_curve(z.loc[z.metric.eq(metric)],['left','right'],['probability'])
             ax.bar((s.left+s.right)/2,s.probability,width=s.right-s.left,color='#287fa8');ax.set(title=metric,ylabel='Run-mean fraction')
         fig.suptitle(title);savefig(fig,figs,'value_revision_distributions')
-        fig,axes=plt.subplots(1,3,figsize=(11,3.5))
-        for ax,metric in zip(axes,('absolute_delta_V','delta_V','absolute_delta_Q')):
-            s=_equal_subject_curve(tables['update_by_computation'],['k'],[metric]).set_index('k')[metric];s=s.loc[s.index>0]
-            ax.plot(s.index,s,'o-');ax.set(title=metric,xlabel='Computation number (surviving decisions)')
-        fig.suptitle(title);savefig(fig,figs,'within_imagination_updates')
         fig,axes=plt.subplots(1,2,figsize=(9,3.6))
         for ax,metrics in zip(axes,(('A_V','U_V'),('A_Q','U_Q'))):
             for metric in metrics:

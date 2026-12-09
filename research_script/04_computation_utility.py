@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""04: computation utility; canonical current analysis."""
+"""Compatibility entrypoint for 04_planning_parameters.py."""
 from common.research_cli import main
 
 if __name__ == "__main__":

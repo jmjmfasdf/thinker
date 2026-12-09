@@ -468,7 +468,7 @@ def analyze(subject, game, behavior_root=None, sample_mode='all'):
         cohort=f'{sample_mode} observations; exact actions primary; complete-bout distributions exclude both boundary ends',
         boundaries='file, is_first, previous terminal, nonincreasing clock, gap > max(0.25 s, 10 median dt)',
         duration_prediction='leave-session-out; predictor scaling fit on training sessions; probabilities per native observation',
-        survival='COSYNE boundary-start-inclusive panel preserved; observed-onset sensitivity also shown; right-censoring respected',
+        survival='COSYNE boundary-start-inclusive panel preserved; observed-onset sensitivity tabulated; right-censoring respected',
         group_averaging='equal runs then participants for survival/duration; equal participants for normalized action/bout distributions',
         peak_caution='Descriptive density peaks, not evidence for two latent control regimes',
         return_caution='A-B-A descriptive excess conditional on file/current action; mechanics and screen state uncontrolled')
@@ -528,7 +528,7 @@ def _render_figures(root,tables):
         ax.plot(z[x],z['mean'],label=label,**kwargs)
         if s.subject.nunique()>1:ax.fill_between(z[x],z['mean']-z['sem'],z['mean']+z['sem'],alpha=.15,color=kwargs.get('color'))
     def style_time(ax):
-        ax.set_xscale('log');ax.set(xlabel='Unchanged action duration (s)',ylabel='Density per log10(s)',xlim=(.005,100));ax.grid(alpha=.15)
+        ax.set_xscale('log');ax.set(xlabel='Bout duration (s)',ylabel='Density per log10(s)',xlim=(.005,100));ax.grid(alpha=.15)
     if len(tables.get('action_distribution',[])):
         d=tables['action_distribution'];d=d.loc[d.representation.eq('exact')]
         # Absent actions receive zero probability for participants with recordings.
@@ -539,7 +539,7 @@ def _render_figures(root,tables):
         z=values.groupby('action')[['observation_fraction','time_fraction']].mean()
         fig,ax=plt.subplots(figsize=(max(10,len(z)*.9),6.5));x=np.arange(len(z));w=.38
         ax.bar(x-w/2,z.observation_fraction,w,label='Recorded observations');ax.bar(x+w/2,z.time_fraction,w,label='Recorded time')
-        ax.set(xticks=x,xticklabels=[labels.loc[a] for a in z.index],ylabel='Fraction\n(equal participant weight)')
+        ax.set(xticks=x,xticklabels=[labels.loc[a] for a in z.index],ylabel='Fraction')
         ax.tick_params(axis='x',rotation=45);ax.legend(frameon=False);save(fig,'action_distribution')
     d=tables.get('duration_density',pd.DataFrame())
     if len(d):
@@ -572,33 +572,16 @@ def _render_figures(root,tables):
         im=ax.imshow(mat,vmin=0,vmax=1,cmap='Blues');names=[name_map[a] for a in order]
         ax.set(xticks=range(len(order)),xticklabels=names,yticks=range(len(order)),yticklabels=names,xlabel='Next exact action',ylabel='Current exact action')
         ax.tick_params(axis='x',rotation=70);fig.colorbar(im,ax=ax,label='P(next action | switch)');save(fig,'switch_destinations')
-    d=tables.get('boundary_sensitivity',pd.DataFrame())
-    if len(d):
-        fig,ax=plt.subplots(figsize=(12,8))
-        for (rep,cohort),r in d.groupby(['representation','cohort']):curve(ax,r,'seconds','density',f'{rep}: {cohort.replace("_"," ")}')
-        style_time(ax);ax.legend(frameon=False,loc='lower left',bbox_to_anchor=(0,1.02));save(fig,'boundary_vocabulary_sensitivity')
-    d=tables.get('native_sample_counts',pd.DataFrame())
-    if len(d):
-        d=d.loc[d.representation.eq('exact')&d.action.eq(0)].copy()
-        if len(d):
-            edges=np.geomspace(.95,5000,65);records=[]
-            for sub,r in d.groupby('subject'):
-                counts=np.histogram(r.n_samples,bins=edges,weights=r['count'])[0]
-                records.append(counts/counts.sum() if counts.sum() else counts)
-            fig,ax=plt.subplots(figsize=(10,6.5));ax.stairs(np.mean(records,axis=0),edges,fill=True,alpha=.6)
-            ax.set(xscale='log',xlabel='Native recorded samples in NOOP bout',ylabel='Bout fraction\n(equal participant weight)')
-            save(fig,'noop_native_samples')
     d=tables.get('persistence_curves',pd.DataFrame())
     if len(d):
-        for cohort,suffix in [('include_boundary_starts',''),('observed_onset','_observed_onset')]:
-            part=d.loc[d.cohort.eq(cohort)]
-            fig,axes=plt.subplots(1,2,figsize=(17,6.5))
-            for active,label,c in [(0,'No input','#2e86c1'),(1,'Active input','#d98d25')]:curve(axes[0],part[part.active.eq(active)],'seconds','survival',label,color=c)
-            for column,label,c in [('to_noop','Release input','#2e86c1'),('to_active','Different active action','#d98d25')]:curve(axes[1],part[part.active.eq(1)],'seconds',column,label,color=c)
-            for ax in axes:ax.set(xlabel='Elapsed bout duration (s)',ylim=(0,1));ax.legend(frameon=False)
-            axes[0].set(ylabel='Survival probability')
-            axes[1].set(ylabel='Cumulative incidence')
-            save(fig,'cosyne_fig2A_action_persistence'+suffix)
+        part=d.loc[d.cohort.eq('include_boundary_starts')]
+        fig,axes=plt.subplots(1,2,figsize=(17,6.5))
+        for active,label,c in [(0,'No input','#2e86c1'),(1,'Active input','#d98d25')]:curve(axes[0],part[part.active.eq(active)],'seconds','survival',label,color=c)
+        for column,label,c in [('to_noop','Release input','#2e86c1'),('to_active','Different active action','#d98d25')]:curve(axes[1],part[part.active.eq(1)],'seconds',column,label,color=c)
+        for ax in axes:ax.set(xlabel='Bout age (s)',ylim=(0,1));ax.legend(frameon=False)
+        axes[0].set(ylabel='Survival probability')
+        axes[1].set(ylabel='Cumulative incidence')
+        save(fig,'cosyne_fig2A_action_persistence')
     d=tables.get('duration_prediction',pd.DataFrame())
     if len(d):
         fig,axes=plt.subplots(1,3,figsize=(21,7))
@@ -620,14 +603,7 @@ def _render_figures(root,tables):
         labels={'noop_to_active':'NOOP → active','active_to_other':'Active → any other action','active_to_noop':'Active → NOOP'}
         for ax,pop in zip(axes,['noop_to_active','active_to_other','active_to_noop']):
             curve(ax,d[d.population.eq(pop)],'seconds','probability',labels[pop],color='#176b98')
-            ax.set(xscale='log',xlabel='Elapsed action duration (s)',ylabel='Probability per\nrecorded observation')
+            ax.set(xscale='log',xlabel='Bout age (s)',ylabel='Switch probability\nper observation')
             ax.legend(frameon=False,loc='lower left',bbox_to_anchor=(0,1.02))
         save(fig,'cosyne_fig2C_duration_switch_probability')
-    d=tables.get('return_patterns',pd.DataFrame())
-    if len(d):
-        z=d.groupby('action_name')[['return_fraction','conditional_reference']].mean()
-        fig,ax=plt.subplots(figsize=(max(10,len(z)*.9),7));x=np.arange(len(z));w=.38
-        ax.bar(x-w/2,z.return_fraction,w,label='Observed A → B → A');ax.bar(x+w/2,z.conditional_reference,w,label='Conditional independence reference')
-        ax.set(xticks=x,xticklabels=z.index,ylabel='Return fraction',xlabel='Middle action B');ax.tick_params(axis='x',rotation=50);ax.legend(frameon=False,loc='lower left',bbox_to_anchor=(0,1.02))
-        save(fig,'descriptive_return_patterns')
     return artifacts

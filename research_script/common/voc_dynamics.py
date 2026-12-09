@@ -67,7 +67,7 @@ class Readout:
             raise ValueError('VoC dynamics requires captured linear actor heads')
         # The original checkpoint also pickles its return-stat buffer. Resolve
         # that class from its frozen capture runtime, not today's training code.
-        runtime = Path(actor).parents[4]
+        runtime = checkpoint_runtime(actor)
         buffer_source = runtime/'runtime_source/thinker/thinker/buffer.py'
         loaded = sys.modules.get('thinker.buffer')
         if loaded is None:
@@ -275,6 +275,14 @@ def extract(prepared, actor, cfg, chunk_size=256):
         scope='observational frozen readouts; no counterfactual reward utility')
 
 
+def checkpoint_runtime(actor):
+    """Owning frozen campaign for both milestone and rolling checkpoint layouts."""
+    checkpoint_root=next((p for p in Path(actor).resolve().parents if p.name=='checkpoints'),None)
+    if checkpoint_root is None:
+        raise ValueError('Actor is not inside a frozen campaign checkpoints directory: '+str(actor))
+    return checkpoint_root.parent
+
+
 def checkpoint_for_capture(metadata, campaigns=None):
     """Prefer the campaign owning this capture over duplicate checkpoint archives.
 
@@ -297,15 +305,19 @@ def checkpoint_for_capture(metadata, campaigns=None):
         raise ValueError('Multiple campaigns claim this capture: '+str(capture))
     if owners:
         cp = metadata['checkpoint']
-        folder = owners[0]/'checkpoints'/cp['logical_xpid']/'milestones'/str(cp['requested_step'])
+        folder = owners[0]/'checkpoints'/cp['logical_xpid']
+        if cp['requested_step'] is not None:
+            folder = folder/'milestones'/str(cp['requested_step'])
         actor, config = (folder/cp[k]['name'] for k in ('actor', 'config'))
-        for kind, path in (('actor', actor), ('config', config)):
+        for kind in ('actor', 'config', 'model'):
+            if kind not in cp:continue  # Legacy actor/config-only metadata.
+            path=folder/cp[kind]['name']
             if not path.is_file() or sha(path) != cp[kind]['sha256']:
                 raise ValueError('Capture-owned checkpoint hash mismatch: '+str(path))
     else:
         # Preserve supported legacy callers, but never search arbitrary runtimes.
         folder, actor, config = find_checkpoint({'semantic': {'checkpoint': metadata['checkpoint']}})
-    buffer = Path(actor).parents[4]/'runtime_source/thinker/thinker/buffer.py'
+    buffer = checkpoint_runtime(actor)/'runtime_source/thinker/thinker/buffer.py'
     if not buffer.is_file():
         raise FileNotFoundError('Capture checkpoint has no frozen buffer runtime: '+str(buffer))
     return folder, actor, config
@@ -338,7 +350,7 @@ def prepare(args, prepared):
         manifest=meta['manifest_sha256'],sources=stamps,
         decisions=sha(prepared.get('decisions_path',Path(prepared['cache'])/'tables/decisions.csv.gz')),
         sample_mode=prepared.get('sample_mode','all'),
-        frozen_buffer=sha(Path(actor).parents[4]/'runtime_source/thinker/thinker/buffer.py')))
+        frozen_buffer=sha(checkpoint_runtime(actor)/'runtime_source/thinker/thinker/buffer.py')))
     with ResultStore(root,dict(subject=subject,game=game,capture=meta['manifest_sha256']),resume=True) as store:
         qa = None
         with store.stage('prepare',token) as stage:

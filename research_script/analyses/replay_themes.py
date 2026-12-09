@@ -24,8 +24,10 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-from .value_updates import trace, updates
+from .value_updates import trace
+from analyses.validation_allocation import _plot_budget_histogram
 from common.io import signature
+from common.research_inputs import capture_planning_settings
 from common.inference import fit_pooled
 from panels.mu_heatmaps import kernel_surface, mean_surfaces
 
@@ -94,14 +96,23 @@ def verify_packs(t, record):
 
 
 def find_checkpoint(plan):
+    """Resolve the exact frozen capture bundle, including rolling snapshots.
+
+    A capture can explicitly use a non-milestone checkpoint (sub005 Enduro).
+    Never substitute the current training checkpoint or choose by modification
+    time: actor, world model and configuration must all match the capture.
+    """
     cp = plan['semantic']['checkpoint']
-    candidates = list((REPO/'logs/visualization/campaigns').glob(
-        '*/checkpoints/'+cp['logical_xpid']+'/milestones/10000000'))
+    roots = sorted((REPO/'logs/visualization/campaigns').glob(
+        '*/checkpoints/'+cp['logical_xpid']))
+    candidates = [folder for root in roots
+                  for folder in [root, *sorted((root/'milestones').glob('*'))]
+                  if folder.is_dir()]
     for folder in candidates:
-        actor = folder/cp['actor']['name']
-        config = folder/cp['config']['name']
-        if actor.is_file() and config.is_file() and trace.sha(actor) == cp['actor']['sha256'] and trace.sha(config) == cp['config']['sha256']:
-            return folder, actor, config
+        files = {role: folder/cp[role]['name'] for role in ('actor', 'model', 'config')}
+        if all(path.is_file() for path in files.values()) and all(
+                trace.sha(path) == cp[role]['sha256'] for role, path in files.items()):
+            return folder, files['actor'], files['config']
     raise FileNotFoundError('No checkpoint matching the capture hashes: '+cp['logical_xpid'])
 
 
@@ -124,6 +135,33 @@ def normalized(d):
     return d
 
 
+def searched_q_updates(q0, q1, n0, n1, search, depth, action):
+    """Measure visited-to-visited Q revision only on the traversed root branch."""
+    events = np.flatnonzero(search)
+    changes = np.zeros(len(q0), dtype=float)
+    supported = np.zeros(len(q0), dtype=bool)
+    if not len(events):
+        return changes, supported
+    starts = depth[events] == 0
+    if not starts[0]:
+        raise ValueError('Search begins without a root action')
+    last_start = np.maximum.accumulate(np.where(starts, np.arange(len(events)), 0))
+    branch = action[events[last_start]].astype(int)
+    if np.any((branch < 0) | (branch >= q0.shape[1])):
+        raise ValueError('Search selected an invalid root action')
+    # Re-evaluating a float32 return can round the same off-path Q differently.
+    same = np.isclose(q1[events], q0[events], atol=2e-6, rtol=8*np.finfo(np.float32).eps)
+    same[np.arange(len(events)), branch] = True
+    if not same.all():
+        row, col = np.argwhere(~same)[0]
+        ev = events[row]
+        raise ValueError(f'Off-path root Q changed at event {ev}, action {col}: {q0[ev,col]} -> {q1[ev,col]}')
+    valid = (n0[events, branch] > 0) & (n1[events, branch] > 0)
+    supported[events] = valid
+    changes[events[valid]] = np.abs(q1[events[valid], branch[valid]] - q0[events[valid], branch[valid]])
+    return changes, supported
+
+
 def extract_unit(input_root, cache_root, subject, game):
     import torch
     import yaml
@@ -141,12 +179,13 @@ def extract_unit(input_root, cache_root, subject, game):
     plan = trace.read_json(capture/'capture_plan.json')
     folder, actor, config = find_checkpoint(plan)
     cfg = yaml.safe_load(config.read_text())
+    cfg.update(capture_planning_settings(manifest['episodes'], cfg.get('planning_meta_enabled', False)))
     assert cfg['critic_enc_type'] == 0 and not cfg['sep_actor_critic'] and cfg['last_layer_n'] == 0
     assert cfg['model_enc_type'] == 0
     ident = dict(version=VERSION, subject=subject, game=game, input=str(capture.resolve()),
         manifest_sha256=complete['manifest_sha256'], checkpoint=plan['semantic']['checkpoint'],
         source_sha256=signature(dict(code='\n'.join(inspect.getsource(f) for f in
-            [PackedTrace, verify_packs, find_checkpoint, normalized, extract_unit]), fields=FIELDS,
+            [PackedTrace, verify_packs, find_checkpoint, capture_planning_settings, normalized, searched_q_updates, extract_unit]), fields=FIELDS,
             value_reader=trace.sha(Path(__file__).with_name('value_updates.py')),
             trace_reader=trace.sha(RESEARCH/'common/native_replay.py'))))
     token = signature(ident)
@@ -187,8 +226,8 @@ def extract_unit(input_root, cache_root, subject, game):
         assert np.isfinite(pre).all() and np.isfinite(post).all()
         q0, q1 = field(pre,'root_qs_mean'), field(post,'root_qs_mean')
         n0, n1 = field(pre,'root_ns'), field(post,'root_ns')
-        q_update = updates(q0,q1,n0,n1)
-        assert ((q1[f['search_computation']] != q0[f['search_computation']]).sum(1) <= 1).all()
+        q_update, q_supported = searched_q_updates(q0, q1, n0, n1, f['search_computation'],
+                                                   f['current_node_depth_pre'], f['accepted_primary_action'])
         phase = f['phase_pre'].astype(int)
         value = f['actor_baseline'][:,0].astype(float)
         corrected = value-offsets[phase]
@@ -237,12 +276,9 @@ def extract_unit(input_root, cache_root, subject, game):
             assert (phase[comps]==0).all()
             assert (np.abs(value[endpoints])<clip-1e-5).all() and (np.abs(corrected[endpoints])<clip-1e-5).all()
             delta=np.diff(corrected[endpoints]); used.extend(endpoints)
-            valid_count=0;branch=-1
-            for event in comps:
-                if f['current_node_depth_pre'][event]==0:branch=int(f['accepted_primary_action'][event])
-                assert 0<=branch<len(prior)
-                valid_count+=int(n0[event,branch]>0 and n1[event,branch]>0)
-                assert np.allclose(np.delete(q1[event]-q0[event],branch),0,atol=2e-6,rtol=0)
+            if B and f['current_node_depth_pre'][comps[0]] != 0:
+                raise ValueError('Decision starts search below the root')
+            valid_count=int(q_supported[comps].sum())
             base=dict(subject=subject,game=game,session=meta['session'],run=meta['source_id'],
                 episode=meta['episode_id'],trace=str(path.resolve()),decision=j,root_event=left,
                 real_event=right,source_frame=src,time=now,source_dt=dt,age=age,
@@ -419,7 +455,8 @@ def unit03(d,e,out,cfg):
     trace.write_json(out/'summary.json',diag)
     title=f"{LABELS[d.game.iloc[0]]} · sub{int(d.subject.iloc[0]):03d} · 10M"
     fig,ax=plt.subplots(figsize=(7,3.6));z=frames['budget_distribution'].groupby('budget').probability.mean()
-    ax.bar(z.index,z,width=.85,color=COLORS[0]);ax.set(xlabel='Imagination computations',ylabel='Fraction of decisions',title=title)
+    _plot_budget_histogram(ax, z, width=.85, color=COLORS[0])
+    ax.set(xlabel='Imagination computations',ylabel='Fraction of decisions',title=title)
     savefig(fig,figs,'planning_budget_histogram')
     fig,axes=plt.subplots(1,3,figsize=(12,3.8))
     z=frames['gate_calibration'].groupby('bin')[['probability','actual']].mean()
@@ -430,11 +467,6 @@ def unit03(d,e,out,cfg):
         ax.bar(np.arange(2)-.16,z.probability,.3,label='Gate probability',color=COLORS[0]);ax.bar(np.arange(2)+.16,z.actual,.3,label='Actual continue',color=COLORS[1])
         ax.set(xticks=[0,1],xticklabels=['VOC < 0','VOC > 0'],ylim=(0,1),title=source.upper()+' self-evaluation')
     axes[1].legend(fontsize=8);fig.suptitle(title);savefig(fig,figs,'voc_and_actual_continuation')
-    fig,axes=plt.subplots(1,3,figsize=(12,3.5))
-    for ax,metric in zip(axes,['ema_initial','root_value','M']):
-        z=frames['state_budget'].query('metric == @metric').groupby('bin').budget.mean()
-        ax.plot((z.index+.5)/10,z,'o-');ax.set(xlabel=metric+' percentile within run',ylabel='Mean imagination count')
-    fig.suptitle(title);savefig(fig,figs,'state_dependent_budget')
     v['run_label']=v.episode;v['real_step']=v.decision;v['log_search_steps']=np.log1p(v.search_steps)
     effects=[]
     for source in ['ema','online']:
@@ -509,8 +541,9 @@ def group_plots(data,stage,themes,subjects,games):
                     pd.concat(parts).to_csv(tables/(name+'.csv'),index=False)
                 b=pd.read_csv(tables/'budget_distribution.csv').groupby(['subject','budget']).probability.mean().reset_index()
                 fig,ax=plt.subplots(figsize=(7,3.8))
-                for s,r in b.groupby('subject'):ax.plot(r.budget,r.probability,'o-',ms=3,lw=1,label=f'sub{s:03d}')
-                z=b.groupby('budget').probability.mean();ax.bar(z.index,z,width=.85,alpha=.2,color='gray',label='Equal-subject mean')
+                for s,r in b.loc[b.budget >= 1].groupby('subject'):ax.plot(r.budget,r.probability,'o-',ms=3,lw=1,label=f'sub{s:03d}')
+                z = b.groupby('budget').probability.mean()
+                _plot_budget_histogram(ax, z, width=.85, alpha=.2, color='gray', label='Equal-subject mean')
                 ax.set(xlabel='Imagination computations',ylabel='Fraction of decisions',title=LABELS[game]);ax.legend();savefig(fig,figs,'planning_budget_histogram')
                 sign=pd.read_csv(tables/'sign_conditioned_continuation.csv').groupby(['subject','source','sign'])[['probability','actual']].mean().reset_index()
                 sign.to_csv(tables/'subject_sign_conditioned_continuation.csv',index=False)

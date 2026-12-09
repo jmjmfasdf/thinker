@@ -18,7 +18,7 @@ RAW_TABLES={'observations','bouts','decisions','choices','decision_scores','deci
     'voc_temporal_records','voc_window_features',
     'choice_observations','task_state_observations','primary_predictions','primary_windows','primary_directional_features',
     'risk','risk_set','risk_observations','matched_pairs','heatmap_points',
-    'action_support_windows','action_support_predictions'}
+    'action_support_windows','action_support_predictions','stop1_decisions'}
 EXAMPLE_TABLES={'primary_examples','primary_example_trajectories','primary_example_human',
     'bout_examples','bout_example_trajectories'}
 POPS=('overall','noop_to_active','active_to_other','active_to_noop')
@@ -69,6 +69,8 @@ def _group_040608_summaries(number,tables):
             add('paired_utility',long,['protocol','nominal_step','metric'],'value')
         tables.pop('state_outcomes',None)
     elif number=='06':
+        from .stop1_benefit import group_tables
+        group_tables(tables)
         d=tables.get('policy_revision_run_means',pd.DataFrame())
         if len(d):
             metrics=['same_phase_policy_js','stop_input_policy_js','total_policy_js']
@@ -149,7 +151,6 @@ def _render_group_040608(number,tables,title,save):
                 ax.set(xlabel='Actual computation count',ylabel='Policy JS divergence',title=label)
             fig.suptitle(title+' · equal runs, then equal participants; thin lines are participants')
             save(fig,'policy_revision_group')
-        nested('actor_readout','cross_entropy',['R0_prior','R1_quantity','R2_search'])
     elif number=='08':
         p=tables.get('participant_temporal_continuity',pd.DataFrame());g=tables.get('group_temporal_continuity',pd.DataFrame())
         carry=tables.get('participant_carry_allocation',pd.DataFrame());cg=tables.get('group_carry_allocation',pd.DataFrame())
@@ -302,6 +303,11 @@ def aggregate(number,args,units):
         heatmaps='Common pooled1–99% axes; original COSYNE Gaussian kernel per participant; mean of supported participant probabilities; minimum min(4,requested subjects).',
         population_inference='Descriptive participant comparison; few participants do not establish a population mechanism',
         input_scope='Persisted canonical tables only; no raw replay/checkpoint access')
+    if number=='06' and 'stop1_group_tests' in tables:
+        tests=tables['stop1_group_tests']
+        qa['stop1_inference']='Equal participant estimates; t intervals; exact subject sign-flip; Holm across14 planned group contrasts within game'
+        qa['stop1_partial_tests']=int(tests.n_subjects.lt(len(requested)).sum()) if len(tests) else 14
+        if qa['stop1_partial_tests']:qa['status']='PARTIAL_INPUT_SUPPORT'
     if number=='02' and 'baseline_comparison_accuracy_tests' in tables:
         from analyses.validation_allocation import COMPARISON_INFERENCE, EPISODE_COMPARISON_INFERENCE
         qa['accuracy_inference']=COMPARISON_INFERENCE
@@ -320,24 +326,21 @@ def _render_heatmaps(root,tables,title,save):
     d=tables.get('heatmap_surfaces',pd.DataFrame())
     if not len(d):return
     axes=tables['heatmap_axes'].set_index('metric')
-    for metric,md in d.groupby('metric',sort=False):
+    for metric, md in d.loc[d.owner.eq('group')].groupby('metric', sort=False):
         axis=axes.loc[metric];extent=[axis.x_min,axis.x_max,axis.y_min,axis.y_max]
-        limits={}
-        for pop,p in md.loc[md.owner.eq('group')].groupby('population'):
-            finite=p.probability.dropna();limits[pop]=max(float(finite.quantile(.97)) if len(finite) else 1.,.01)
-        for owner,od in md.groupby('owner',sort=False):
-            fig,axs=plt.subplots(1,4,figsize=(15,3.8),sharex=True,sharey=True)
-            for ax,pop in zip(axs,POPS):
-                p=od.loc[od.population.eq(pop)]
-                image=p.pivot(index='y',columns='x',values='probability').sort_index().sort_index(axis=1).to_numpy()
-                im=ax.imshow(image,origin='lower',extent=extent,aspect='auto',interpolation='bilinear',
-                    vmin=0,vmax=limits.get(pop,1.),cmap='viridis')
-                ax.set(title=LABELS[pop],xlabel='Initial M (within-run z)')
-                if not np.isfinite(image).any():ax.text(.5,.5,'Insufficient shared support',ha='center',transform=ax.transAxes)
-                fig.colorbar(im,ax=ax,shrink=.75,label='P(transition)')
-            axs[0].set_ylabel(metric+' / run mean')
-            fig.suptitle(f'{title} · {owner} · {metric}\nCommon axes; equal participant mean; group requires {int(axis.required_subjects)} supported participants',fontsize=12)
-            save(fig,f'MU_heatmap_{metric}_{owner}')
+        fig,axs=plt.subplots(1,4,figsize=(15,3.8),sharex=True,sharey=True)
+        for ax,pop in zip(axs,POPS):
+            p=md.loc[md.population.eq(pop)]
+            finite=p.probability.dropna()
+            vmax=max(float(finite.quantile(.97)) if len(finite) else 1., .01)
+            image=p.pivot(index='y',columns='x',values='probability').sort_index().sort_index(axis=1).to_numpy()
+            im=ax.imshow(image,origin='lower',extent=extent,aspect='auto',interpolation='bilinear',
+                vmin=0,vmax=vmax,cmap='viridis')
+            ax.set(title=LABELS[pop],xlabel='Initial M (within-run z)')
+            if not np.isfinite(image).any():ax.text(.5,.5,'Insufficient shared support',ha='center',transform=ax.transAxes)
+            fig.colorbar(im,ax=ax,shrink=.75,label='P(transition)')
+        axs[0].set_ylabel(metric+' / run mean')
+        save(fig,f'MU_heatmap_{metric}_group')
 
 
 def render(number,root,tables,title,arrays=None):
@@ -367,6 +370,9 @@ def render(number,root,tables,title,arrays=None):
         written.extend(action_support.render(root,tables))
     if number in ('04','06','08'):
         _render_group_040608(number,tables,title,save)
+        if number=='06':
+            from .stop1_benefit import render as render_stop1
+            written.extend(render_stop1(root,tables))
         return written
     if number=='07':
         _render_heatmaps(root,tables,title,save)

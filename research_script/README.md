@@ -8,7 +8,7 @@ Imagination은 인간의 사고 자체가 아니라, 행동과 뇌 활동에 대
 
 [별도 계획·지표 정의](VOC_ANALYSIS_PLAN.md)에 따라 기존 분석에
 `선택 전 VoC → 실제 계산에서의 갱신 → 다음 VoC/선택 → 인간 행동` 관계를 추가했습니다.
-04의 실제 효용 평가와 11–13 신경 분석은 이번 확장에서 제외합니다.
+04는 아래의 γ·λ 분석을, 11–13은 신경 분석을 수행합니다.
 
 - visualization과 해시가 맞는 원래 checkpoint/config로 동일 단계 readout을 복원합니다.
   원본 환경을 실행하거나 STOP/CONTINUE로 분기하지 않습니다.
@@ -31,7 +31,57 @@ gate 일치는 실행 검증이고, 큰 가치 갱신은 실제 보상 개선의
 새 분석은 VoC의 인과적 효용·최적성을 검증하지 않으며, 기존 Thinker가 모든 세션으로
 학습됐다는 제한도 유지합니다. 전체 참가자 분석 job은 별도로 실행해야 합니다.
 
+05의 게임별 그룹·개인 그림은 같은 그룹 선별표(`voc_figure_selection.csv.gz`)를 사용합니다.
+그룹의 모든 참가자(최소 5명)에게서 같은 방향을 보여야 해당 항목을 그립니다.
+`voc_relation`은 run을 동등하게 평균한 참가자별 구간 곡선에서 VoC와 결과의 Spearman 상관 방향을 사용합니다.
+유효 구간이 3개 미만이거나 방향을 정할 수 없는 참가자가 있으면 해당 항목을 제외합니다.
+`voc_effect`는 참가자별 보정 회귀계수의 부호를 사용하고 조건·critic별로 남은 지표만 표시합니다.
+관계 그림의 p는 참가자를 단위로 한 양측 정확 부호검정이며, 같은 게임의 16개 관계에 대한 Holm 보정값도 표시합니다.
+효과 그림의 별은 각 참가자의 16개 후보 회귀에 대한 Holm 보정 HAC p값입니다(별 1·2·3개 기준은 각각 .05·.01·.001). 오차막대는 개별 95% HAC 구간입니다.
+처음 개인 분석을 할 때 그룹 선별표가 없으면 공통 그림만 생성합니다. 이어서 05를 `--aggregate`로 실행하면 그룹과 그 참가자의 그림을 함께 갱신합니다.
+두 cross-game 그림은 참가자의 세 게임 결과를 한 묶음으로 순열해 게임 평균 제거 상관을 검정합니다. 5명이면 가능한 120개 순열을 모두 사용합니다. 각 패널의 `Panel p`와 별표는 그 가설 하나에 대한 양측 비보정 p값입니다. `planning_panel_tests.csv.gz`에는 패널별 p값과 14개 비교의 Holm 보정값을 함께 저장합니다.
+
 ## 분석 순서
+
+### 06: adaptive 대 local forced-STOP@1 (2026-12-02)
+
+`06_search_to_policy.py`는 `analyses/stop1_benefit.py`의 추가 분석도 실행합니다.
+출력은 기존 `outputs/06/subNNN/game` 및 `outputs/06/group/game`의 `stop1_*` 표/그림입니다.
+새 입력이나 utility CSV는 필요하지 않습니다. 기존 00은 검증 후 재사용하며 없으면 원자료에서 준비합니다.
+
+- `B = log p_adaptive(human) - log p_stop@1(human)`는 인간 행동 로그점수 이득(nats)입니다.
+  adaptive의 이전 이력과 첫 계산을 고정하고 이번 시점만 중단하는 국소 비교입니다.
+  모든 시점에서 계산 예산을 1로 바꾼 replay, 보상 효용, unseen-session 성능이 아닙니다.
+- 실제 STOP의 전체 feature/정책을 복원하여 검증하고, K=1의 차이가 수치 오차 이내인지 확인합니다.
+  STOP의 control/reward 입력, phase embedding, RESET 후 root h/x 복귀를 반영합니다.
+  안전 상한에서 종료한 adaptive 정책은 저장된 실제 REAL 정책을 사용합니다.
+- 계산 시작 전 EMA VoC와 첫 계산 직후 EMA VoC를 구분하며, 전체 시점과 실제 K>1 시점을
+  각각 분석합니다. K=1에서 CONTINUE했을 때의 미관측 이득은 추정하지 않습니다.
+- 시각 변화, 이전 보상, 초기 정책 entropy/margin, 이전 행동 유지시간, root value, carry,
+  session을 통제한 표준화 회귀와 episode 내 HAC64/128/256을 제공합니다. 주 분석은128이며
+  개인/게임별 여섯 adjusted 주 검정에 Holm 보정을 적용합니다.
+- 전환은 원본 행동의 인접 frame 차이로 정의합니다. 전체/15Hz 모두 같은 원본 전환을 사용하고,
+  episode 안에 완전히 포함되는 ±0.5초 창을 평균합니다. 모든 전환과 ±0.5초 내 다른 전환이 없는
+  경우를 나눕니다. 원본 시각의 반열린 bin을 사용하며 보간하지 않습니다.
+- 전환 주변 B와 함께 새/이전 행동을 고정한 `D = gain(new) - gain(old)`를 표시합니다.
+  `B_post_minus_pre`, `D_late_minus_early_pre`는 별도 표에 저장합니다. 미래 행동 label은
+  사후 event outcome을 정의하며 전환의 prospective predictor로 사용하지 않습니다.
+- group은 run 내 event 평균 → 개인 내 동일 run 가중치 → 동일 개인 가중치 순서입니다.
+  개인별 회귀 forest와 group 효과의 t 구간/정확한 양측 subject sign-flip 및 Holm p를 저장합니다.
+- 06의 게임별 그룹 선별표 `policy_figure_selection.csv.gz`에 후보 패널별 참가자 추정치와
+  방향별 인원수를 저장합니다. `voc_relation` 7종은 각 참가자의 run을 동등하게 평균한 구간 곡선에서
+  Spearman 상관을 계산합니다. 유효 구간이 3개 이상이고 그룹 전원(최소 5명)의 방향이 같을 때 표시합니다.
+- `stop1_` 그림은 실제로 추가 계산한 시점(K>1)에서 참가자 전원의 방향이 일치한 패널을 표시합니다.
+  보정 회귀는 계수의 부호, 전환 주변 곡선은 B의 전환 후−전 차이 또는 D의 전환 직전−이른 구간 차이를 사용합니다.
+  기본 0.5초 창에서 B는 전환 전후 각 0.5초 평균, D는 전환 전 두 0.25초 평균을 비교합니다.
+  선별 기준은 기술적 방향 일치입니다. 전체 검정과 Holm p값은 `stop1_group_tests.csv.gz`에 남습니다.
+  `--aggregate`는 그룹과 해당 참가자 그림을 함께 갱신하며, 검증된 그룹 선별표가 없는 개인은 공통 그림만 그립니다.
+
+
+```bash
+python research_script/06_search_to_policy.py --subjects 1 2 3 4 5 6 --sample-mode all
+python research_script/06_search_to_policy.py --subjects 1 2 3 4 5 6 --sample-mode all --aggregate
+```
 
 ### 원본 순서 capture와 분석 표본 (2026-11-26)
 
@@ -56,13 +106,11 @@ reset/terminal/시계 역행/기존 1/6초 초과 gap에서는 episode를 분리
   정확히 초당 15개가 아닐 수 있습니다. 선택 규칙/버전은 `logs/run.json`에 기록됩니다.
 - 공식 01–13은 `--sample-mode all`(기본) 또는 `--sample-mode 15hz`를 받습니다.
   01은 모델과 독립적으로 원본 행동자료에 같은 causal 선택 규칙을 적용하고 bout를 다시
-  구성합니다. 02–13은 00의 선택 decision과 그에 속한 전체 imagination을 사용합니다.
+  구성합니다. 02–13(04 제외)은 00의 선택 decision과 그에 속한 전체 imagination을 사용합니다.
   원본 행동 outcome/전환 시각은 임의로 축약하지 않습니다. 09·10의 feature 배열과
   endpoint 인덱스도 같은 선택으로 정렬하며, 누락된 지원 구간은 연결하지 않습니다.
-- 04의 독립 환경 utility 표는 인간 replay 시계가 아닙니다. `15hz` 선택은 matching
-  `capture_manifest_sha256`와 `episode,real_event`가 있을 때만 가능하고, 없으면
-  명시적으로 `BLOCKED_INPUT`입니다. 새로운 STOP/CONTINUE 실험을 실행하지 않습니다.
-- 01 이후 결과는 `all`과 `15hz` 모두 **`outputs/NN/subNNN/game` 및 `outputs/NN/group/game`**에
+- 04는 capture의 decision_time과 score_mask에 같은 표본 규칙을 직접 적용하고 참가자 내 게임을 함께 분석합니다.
+- 04를 제외한 01 이후 결과는 `all`과 `15hz` 모두 **`outputs/NN/subNNN/game` 및 `outputs/NN/group/game`**에
   저장합니다. 별도의 `native_allframes`나 `samples/<mode>` 폴더를 만들지 않습니다.
   같은 번호·참가자·게임을 다른 표본 모드로 실행하면 검증된 새 결과가 기존 결과를 교체합니다.
   현재 표본 모드는 `logs/run.json`에 기록합니다. 실패한 실행은 이전 성공 결과를 지우지 않습니다.
@@ -93,7 +141,7 @@ python research_script/02_model_validation.py --subjects 1 2 3 4 --sample-mode 1
 | 01 | `01_behavioral_analysis.py` | 원본 버튼 시계열, 행동별 bout 길이·생존곡선·전환 구조; Atari와 Mario 지원 |
 | 02 | `02_model_validation.py` | 실제 기록된 REAL 정책의 사람 행동 확률·정확도·보정과 학습 조건·학습 곡선 확인 |
 | 03 | `03_computation_allocation.py` | 상황별 계산량·깊이, 선택 전 VoC와 자발적 계속/중단, RAM·화면 상태와 계산 배분의 관계 |
-| 04 | `04_computation_utility.py` | 기존의 짝지은 STOP/CONTINUE 환경 평가에서 추가 계산의 실제 효용과 VoC 예측력 |
+| 04 | `04_planning_parameters.py` | Meta-Thinker의 피팅된 할인율 γ와 계산 비용 λ, 참가자 내 게임 비교와 그룹 연관성 |
 | 05 | `05_evaluation_revision.py` | 상상 중 V/Q의 절대 갱신량·방향·계산당 갱신량과 관측 범위 |
 | 06 | `06_search_to_policy.py` | 검색으로 얻은 평가, 이후 계산 제어, 실제 REAL 정책 변화의 연결 |
 | 07 | `07_computation_to_behavior.py` | persist/switch box plot, COSYNE 방식의 매끄러운 관계 지도, 행동·전환에 대한 추가 예측력 |
@@ -220,7 +268,37 @@ python -B research_script/02_model_validation.py --subjects 1 2 3 4 --games pong
 
 `--input-root`는 다른 native capture, `--outputs-root`는 별도의 결과 부모 폴더를 지정합니다.
 `--behavior-root`로 원본 행동 자료를, `--training-root`로 학습 기록을 지정할 수 있습니다.
-04는 `--utility-input`으로 실제 짝지은 평가 CSV와 출처 manifest를 명시해야 합니다.
+04는 완료된 Meta-Thinker visualization만 읽으며 기본 입력은 `logs/visualization/meta_thinker_10m_allframes`입니다.
+`04_planning_parameters.py --subjects 1 2 3 4 5 --games enduro pong spaceinvaders`로 개인 분석 후 같은 인자에 `--aggregate`를 추가해 그룹을 생성합니다.
+결과는 `outputs/04/subNNN/cross_game`과 `outputs/04/group/cross_game`에 저장합니다.
+개인 패널은 관측 깊이의 γ^d, 계산 깊이·횟수 분포, 초기 λ 대비 변화 및 STOP과 CONTINUE가 모두 허용된 첫 선택의 STOP 비율을 표시합니다.
+깊이는 각 계산이 시도한 child edge의 깊이(계산 전 cursor 깊이 + 1)입니다. 상한에 도달한 CONTINUE는 계산 횟수에 포함합니다.
+초기 참조값은 이번 학습 설정인 γ=0.99와 λ=0.0001이며 다른 실험에서는 `--reference-gamma`, `--reference-lambda`로 지정합니다.
+그룹 결과에는 참가자별 연결선, 게임 간 짝차이와 방향별 인원수, 원자료·게임 평균 제거·참가자 및 게임 평균 제거 Pearson r, 참가자 한 명씩 제외하고 다시 중심화한 r이 들어갑니다.
+`observed_depth_discount_change.png`는 각 참가자·게임에서 실제 계산이 방문한 깊이별 횟수로 γ^d와 초기 γ₀^d를 각각 평균한 뒤, 두 평균의 비율을 변화율(%)로 표시합니다. 한 선은 같은 참가자의 세 게임을 연결합니다.
+독립 관측 단위는 참가자·게임당 피팅 한 쌍입니다. 변화율의 기준은 학습 초기값입니다.
+
+### 04·05·07의 피팅 파라미터와 관측값
+
+04의 `planning_allocation`은 γ–평균 탐색 깊이, λ–행동당 계산 횟수, λ–첫 자율 선택의 중단율을 그립니다.
+05의 `planning_value_revision`은 두 파라미터 각각을 초기 EMA VoC, 누적 절대 가치 갱신량 A_V, 계산당 갱신량 U_V, 부호 있는 순변화 D_V와 연결합니다.
+`allocation_value_revision`은 행동당 평균 계산 횟수와 초기 VoC·A_V·U_V의 관계를 한 행에 표시합니다. A_V는 계산 횟수만큼 절대 변화를 더한 값이므로 U_V를 함께 읽습니다. 평균 탐색 깊이와의 관계도 수치 표와 기존 14개 비교의 Holm 보정에 포함합니다.
+07의 `planning_human_switch`는 두 파라미터를 원본 직전 버튼 대비 전환 확률, 같은 run에서 전환 시점과 유지 시점의 U_V 평균 차이, 내부 평가 변수군이 보류 세션 전환 예측에 더한 프레임당 로그점수와 비교합니다. 이 세 지표는 run에 동일 가중치를 주며 차이 계산에는 두 조건이 모두 관측된 run만 사용합니다.
+07의 각 패널에는 게임 평균을 제거한 Pearson r과 양측 비보정 순열 p값을 표시합니다. 참가자의 세 게임을 한 묶음으로 순열하며 5명이면 가능한 120가지를 모두 사용합니다. 여섯 패널의 Holm 보정값은 `planning_panel_tests.csv.gz`에 함께 저장합니다.
+게임별 그룹 폴더에는 그룹 평균 heatmap 4장, 개인 폴더에는 해당 참가자 축으로 추정한 heatmap 4장을 그립니다.
+
+점 하나는 참가자·게임 한 조합입니다. 색은 게임, 점 모양은 참가자입니다. 점은 원래 단위로 표시하고 게임별 선은 각 게임 평균을 지나며 게임 평균 제거 후 공통 기울기를 사용합니다. 그림의 r은 게임 평균 제거 후의 기술적 Pearson 상관입니다.
+각 번호의 `group/cross_game/tables/planning_associations.csv.gz`에는 원자료, 게임 평균 제거, 참가자와 게임 효과 동시 제거, 파라미터가 예측변수일 때 게임과 다른 피팅 파라미터를 함께 보정한 상관과 기울기가 있습니다. 참가자를 한 명씩 제외한 결과도 매번 다시 보정합니다. 상관은 조합 간 관측 관계이며 파라미터 개입이나 프레임 단위 인과 효과를 추정하지 않습니다.
+
+05·07의 다게임 `--aggregate`는 해당 번호의 개인 결과에 저장된 visualization 출처·피팅값과 그 번호 자체의 검증된 표를 사용합니다. 이전 고정 파라미터 모델에서는 기존 분석을 유지합니다. 최신 개인 결과가 있으면 다음 명령으로 새 그룹 그림만 생성할 수 있습니다.
+
+```bash
+python research_script/04_planning_parameters.py --subjects 1 2 3 4 5 --aggregate
+python research_script/05_evaluation_revision.py --subjects 1 2 3 4 5 --aggregate --planning-links-only
+python research_script/07_computation_to_behavior.py --subjects 1 2 3 4 5 --aggregate --planning-links-only
+```
+
+05·07은 `--render-only`를 추가하면 저장된 그룹 표에서 다시 그립니다. 모든 번호에서 `--sample-mode`는 원래 개인 분석의 모드와 일치해야 합니다.
 08의 도착 시 예측 불일치에는 `--forecast-input`의 검증된 예측이 필요합니다.
 입력이 없으면 해당 추정값은 결측/지원 불가로 기록하며 다른 지표로 대신하지 않습니다.
 10은 `--rich-reuse`로 완료된 기존 rich extraction을 지정할 수 있습니다. 이 경우에도
@@ -231,7 +309,8 @@ capture·checkpoint·artifact hash를 확인한 뒤 수치 자료만 재사용�
 
 ### 02의 저장된 baseline 비교
 
-`--baseline-root`에는 `run_metrics.csv`, `manifest.json`, `qa.json`이 있는 디렉터리를 지정합니다.
+`--baseline-root`에는 `run_metrics.csv`, `manifest.json`, `qa.json`이 있는 디렉터리 또는
+`action_metrics/`와 `predictions/`, `manifest.json`, `qa.json`을 포함하는 원본 export 루트를 지정합니다.
 요청된 비교 입력은 명시적 예외로 사용하며, 원본 baseline 파일은 수정하지 않습니다.
 기존 Thinker 점수는 사용하지 않고 DQN+BC, DRC+BC, fixed-rollout+BC와 현재 native
 Dynamic Thinker의 최종 REAL 정책을 비교합니다. 참가자·게임·seed·run 중복 및 run 범위를
@@ -256,38 +335,45 @@ y축은 백분율이 아닌 **0–1 accuracy**이며, 라벨은 `Accuracy`입니
 **그룹 그림은 참가자별 subfigure(4명이면 2×2)**로 나누며, 각 패널의 네 모델 box는
 해당 참가자의 episode/run별 accuracy를 표시합니다. 모든 패널은 같은 y축 범위를 사용합니다.
 여기서 episode/run은 baseline과 공유하는 **원본 행동 파일(session/block/game)** 단위로,
-Atari life나 개별 프레임을 새 독립 episode로 세지 않습니다. 현재 두 지원 게임은 개인당 11개 run입니다.
+Atari life나 개별 프레임을 새 독립 episode로 세지 않습니다. 세 게임 모두 개인당 11개 run입니다.
 요청한 참가자만 포함하며, baseline의 다른 참가자나 과거 Thinker를 섞지 않습니다.
 대제목·하단 작은 설명 없이 참가자 식별자만 패널에 표시합니다. 원본 run별 점수, 참가자별 점수, 표본 수와 지원
 범위도 CSV로 저장하므로 `--render-only`는 baseline 원자료를 다시 읽지 않습니다.
 
-현재 저장된 baseline은 Pong·Space Invaders만 포함합니다. Enduro는 기존 02 분석은
-수행하되 baseline 비교 지원 불가를 coverage/QA에 기록하고 4모델 그림을 만들지 않습니다.
+Enduro의 `enduro_20261127` export도 지원합니다. `--baseline-root`에 이 루트를 지정하면
+`predictions/{dqn,drc,fixed_rollout}/subNNN_game0_seed0.csv.gz`와 완료 sidecar를 직접 읽습니다.
+중간 NPZ를 만들지 않으며 9개 행동 확률, 모델 간 전체 프레임/행동 이력 일치, 원본 행동 자료와
+capture의 SHA256 일치, 공식 전체 프레임 점수 재현을 검증합니다. 이 export는 초기화와 마지막
+관측까지 포함하므로, capture manifest에 명시된 **초기 2개 미평가 edge와 마지막 관측**만
+비교에서 제외합니다. `all`에서는 나머지 전체 scored 프레임이 모두 일치해야 하며 중간 누락은 실패합니다.
+제외된 프레임/이유는 `baseline_comparison_boundary_exclusions`, run별 경계 제외와 15Hz 선택 제외는
+`baseline_comparison_alignment`에 따로 저장합니다. 기존 Pong·SI aligned NPZ의 전수 일치 조건은 유지합니다.
+
+```bash
+python -B research_script/02_model_validation.py --subjects 1 2 3 4 5 6 --games enduro --sample-mode all --baseline-root research_script/outputs/00_baseline_comparison/enduro_20261127 --workers 2 --resume
+python -B research_script/02_model_validation.py --subjects 1 2 3 4 5 6 --games enduro --sample-mode all --baseline-root research_script/outputs/00_baseline_comparison/enduro_20261127 --aggregate --resume
+```
 이 그림은 동일 decision의 paired 비교이지만 **학습 자료와 겹치는 기술적 행동 적합도
 비교**입니다. 평가 시점을 맞추어도 학습량·계산량을 통제한 비교나 held-out 일반화
 검증이 되지는 않습니다. 원본 행동 파일의 현재 SHA256을 기록하되, archive에 없는
 과거 이미지 파일 hash의 일치까지 검증했다고 주장하지 않습니다.
 
-`baseline_comparison_accuracy_tests.csv.gz`에는 6개 모델 쌍의 정확도 차이(percentage point),
-독립 단위 수, 양측 exact paired sign-flip p값, Holm 보정 p값을 저장합니다.
-그룹에서는 참가자별 평균을 짝짓고, 개인에서는 같은 session의 모든 run 차이를 함께
-부호 반전합니다(효과 크기는 run 수 가중 session 기여량으로 기존 equal-run 평균과 일치).
-프레임이나 seed를 독립 표본으로 늘리지 않습니다. 검정은 단위 간 독립성과 귀무가설하
-차이 부호의 교환 가능성을 가정합니다. 평가 시점은 같지만 학습 자료와 겹치므로
-공통 시점에서의 집계 정확도 차이에 관한 **탐색적 검정**으로 해석합니다.
-기존 참가자 수준 검정과 개별 그림은 6개 비교를 Holm 보정하고 `*` p<.05, `**` p<.01, `***` p<.001,
-비유의는 `ns`, 독립 단위 2개 미만은 `NA`로 표시합니다. 참가자 4명의 양측 exact 검정은
-최소 raw p값이 .125입니다. 이 검정 결과는 그대로 보존하지만, 새 그룹 그림의 별표에는 사용하지 않습니다.
+개인 그림과 그룹 그림의 참가자별 패널은 동일한 **run 단위** 별표를 표시합니다.
+각 run은 원본 행동 파일 하나(session/block/game)입니다. 같은 평가 시점에서 계산한
+두 모델의 run별 정확도를 짝지어 양측 exact sign-flip 검정을 수행합니다. 각 run은
+동일한 가중치를 가지며, baseline의 여러 seed는 run 안에서 먼저 평균합니다.
 
-그룹 패널의 별표는 `baseline_comparison_episode_accuracy_tests.csv.gz`의 **개인 내 episode-paired**
-양측 exact sign-flip 검정입니다. 같은 run·동일 프레임에서 평가한 두 모델 accuracy의 차이를
-run별 동일 가중하여 검정하며, **각 참가자/게임 패널의 모델 6쌍**을 Holm 보정합니다.
-seed·프레임 수나 다른 참가자의 run으로 표본 수를 늘리지 않습니다. 단, 같은 session의
-episode들은 의존할 수 있으므로 이는 **episode 독립성 가정하의 탐색적 비교**이지
-참가자 모집단에서의 유의성이나 held-out 일반화 증거가 아닙니다. session을 함께 부호 반전하는
-보수적 민감도 검정도 `baseline_comparison_session_accuracy_tests.csv.gz`에 저장합니다.
-episode 검정에서 별표가 나와도 session 검정에서는 나오지 않을 수 있습니다.
-검정은 analyze 단계에서 저장하며, render-only는 저장된 검정 결과만 읽습니다.
+개인 결과의 `baseline_comparison_accuracy_tests.csv.gz`와 그룹 결과의
+`baseline_comparison_episode_accuracy_tests.csv.gz`에 참가자·게임별 검정 결과가 있습니다.
+각 참가자·게임에서 모델 여섯 쌍을 Holm 보정하고, 그림에는 Dynamic Thinker와 기준 모델
+세 개의 비교를 표시합니다. 보정 p값에 따라 `*` p<.05, `**` p<.01, `***` p<.001,
+그 이외는 `ns`, run이 두 개 미만이면 `NA`입니다.
+
+이 검정은 run 간 정확도 차이의 부호를 독립적으로 뒤집을 수 있다고 가정합니다.
+같은 세션의 run 간 의존성을 고려한 검정은 개인·그룹의
+`baseline_comparison_session_accuracy_tests.csv.gz`에 별도로 저장합니다.
+그룹의 `baseline_comparison_accuracy_tests.csv.gz`는 참가자를 단위로 검정한 표입니다.
+검정표는 분석 단계에서 생성합니다. render-only는 저장된 run 단위 검정표를 읽습니다.
 기존 개인 02 결과가 있으면 `02_model_validation.py --subjects 1 2 3 4 --games pong spaceinvaders
 --sample-mode all --aggregate`로 새 group 표와 그림만 갱신할 수 있습니다. 원본 replay 재추출은 필요 없습니다.
 
@@ -413,7 +499,7 @@ Group은 `participant_scores`, `group_scores`, `participant_destinations`,
 | --- | --- |
 | 00 training diagnostics, 01 model fidelity | 02 모델 검증 |
 | 03 dynamic control, 09 task-state | 03 계산 배분 |
-| 10 computation utility | 04 계산 효용 |
+| 10 computation utility | 이전 환경 효용 평가. 현재 04는 γ·λ 분석 |
 | 02의 V/Q 갱신·행동 관계, 05 prediction | 05 갱신 / 07 행동 관계 |
 | 04 search-to-action | 06 검색에서 정책으로 |
 | 12 continuous dynamics | 08 관측 간 연속성 |

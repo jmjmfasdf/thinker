@@ -126,6 +126,8 @@ def test_render_reads_saved_tables_only(comparison,tmp_path):
     def save(fig,name,comparison=False):
         assert comparison and name=='human_action_four_model_boxplot'
         assert len(fig.axes)==1
+        brackets=[line for line in fig.axes[0].lines if line.get_gid()=='accuracy-significance-bracket']
+        assert [(line.get_xdata()[0],line.get_xdata()[-1]) for line in brackets]==[(2,3),(1,3),(0,3)]
         assert all(len(ax.collections)==4 for ax in fig.axes)
         assert fig._suptitle is None or not fig._suptitle.get_text()
         assert not fig.texts
@@ -213,7 +215,7 @@ def test_exact_four_participants_and_holm_cannot_make_stars():
     assert not tests.decision_matched.any()
 
 
-def test_individual_runs_flip_together_by_session(comparison):
+def test_individual_run_inference_and_session_sensitivity(comparison):
     args,native=comparison
     tables,_=compare(args,1,'pong',native)
     points=[]
@@ -224,6 +226,11 @@ def test_individual_runs_flip_together_by_session(comparison):
                     run=f'sub001_ses{session:02d}_block{block:02d}_game1',accuracy=.65+.02*i+.001*session))
     tables['baseline_comparison_run_scores']=pd.DataFrame(points)
     tests=validation.comparison_accuracy_tests(tables)
+    assert tests.unit.eq('episode').all() and tests.n_units.eq(12).all()
+    np.testing.assert_allclose(tests.p_raw,2/2**12)
+    np.testing.assert_allclose(tests.p_holm,6*2/2**12)
+    assert tests.significance.eq('**').all()
+    tests=validation.comparison_accuracy_tests(tables,unit='session')
     assert tests.unit.eq('session').all() and tests.n_units.eq(3).all()
     assert tests.n_pairs.eq(12).all()
     np.testing.assert_allclose(tests.p_raw,.25)
@@ -239,6 +246,8 @@ def test_ties_and_insufficient_units(comparison):
     args,native=comparison
     tables,_=compare(args,1,'pong',native)
     tests=tables['baseline_comparison_accuracy_tests']
+    assert tests.n_units.eq(2).all() and tests.status.eq('ok').all()
+    tests=tables['baseline_comparison_session_accuracy_tests']
     assert tests.status.eq('insufficient_units').all()
     assert tests.p_holm.isna().all() and tests.significance.eq('NA').all()
 
@@ -265,8 +274,9 @@ def test_accuracy_only_zoom_does_not_hide_points(minimum):
             for model,collection in zip(validation.COMPARISON_MODELS,ax.collections):
                 np.testing.assert_allclose(collection.get_offsets()[:,1],points.loc[points.model.eq(model),'accuracy'])
             assert (lo>0)==any(line.get_gid()=='y-axis-break' for line in ax.lines)
-            assert sum(line.get_gid()=='accuracy-significance-bracket' for line in ax.lines)==6
-            assert [t.get_text() for t in ax.texts if t.get_gid()=='accuracy-significance']==['**']*6
+            brackets=[line for line in ax.lines if line.get_gid()=='accuracy-significance-bracket']
+            assert [(line.get_xdata()[0],line.get_xdata()[-1]) for line in brackets]==[(2,3),(1,3),(0,3)]
+            assert [t.get_text() for t in ax.texts if t.get_gid()=='accuracy-significance']==['**']*3
             assert not fig.texts and not ax.get_title()
         plt.close(fig)
     validation._plot_baseline_comparison(tables,'No title',save)
@@ -339,6 +349,25 @@ def test_episode_panel_inputs_fail_closed(problem):
     else:runs.loc[0,'accuracy']=np.nan
     tables['baseline_comparison_run_scores']=runs
     with pytest.raises(ValueError):validation.comparison_episode_tests(tables)
+
+
+def test_individual_figure_matches_group_run_tests_and_rejects_old_session_table():
+    import matplotlib.pyplot as plt
+    group=episode_comparison()
+    _,individual,_=validation.comparison_subject_panels(group)[0]
+    primary=validation.comparison_accuracy_tests(individual)
+    individual['baseline_comparison_accuracy_tests']=primary
+    group_rows=group['baseline_comparison_episode_accuracy_tests'].query('subject == 1')
+    pd.testing.assert_frame_equal(primary,group_rows[primary.columns].reset_index(drop=True))
+    def check(fig,*args,**kwargs):
+        labels=[t.get_text() for t in fig.axes[0].texts if t.get_gid()=='accuracy-significance']
+        assert labels==['**']*3
+        plt.close(fig)
+    validation._plot_baseline_comparison(individual,'',check)
+    individual['baseline_comparison_accuracy_tests']=validation.comparison_accuracy_tests(individual,unit='session')
+    with pytest.raises(ValueError,match='run-level tests'):
+        validation._plot_baseline_comparison(individual,'',check)
+    plt.close('all')
 
 
 def test_episode_render_is_saved_table_only_and_rejects_stale_tests(monkeypatch):

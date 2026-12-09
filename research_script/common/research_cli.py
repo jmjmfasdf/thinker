@@ -18,12 +18,12 @@ from .io import signature, clean
 from .sampling import mode
 
 THEMES={'00':'native_preparation','01':'behavioral_analysis','02':'model_validation',
-'03':'computation_allocation','04':'computation_utility','05':'evaluation_revision',
+'03':'computation_allocation','04':'planning_parameters','05':'evaluation_revision',
 '06':'search_to_policy','07':'computation_to_behavior','08':'evaluation_continuity',
 '09':'evaluation_accumulation','10':'control_patterns','11':'neural_encoding',
 '12':'neural_decoding','13':'neural_rsa'}
 MODULES={'01':'human_behavior','02':'validation_allocation','03':'validation_allocation',
-'04':'utility_current','05':'revision_behavior','06':'policy_continuity',
+'04':'planning_parameters','05':'revision_behavior','06':'policy_continuity',
 '07':'revision_behavior','08':'policy_continuity','09':'temporal_pipeline',
 '10':'control_pattern_pipeline','11':'neural_current','12':'neural_current','13':'neural_current'}
 
@@ -44,10 +44,18 @@ def parser(number):
     p.add_argument('--training-root',type=Path)
     if number=='02':
         p.add_argument('--baseline-root',type=Path,
-                       help='Saved action_metrics folder; audit scores and compare four models on identical decisions')
+                       help='Saved action_metrics folder or full-frame export root (action_metrics + predictions); compare identical decisions')
         p.add_argument('--baseline-predictions-root',type=Path,
-                       help='Audited aligned_arrays folder; default: sibling full_data_scope_audit/aligned_arrays of baseline-root')
-    p.add_argument('--utility-input',type=Path)
+                       help='Audited aligned_arrays or raw predictions folder; default follows the baseline-root export format')
+    if number in ('05','07'):
+        p.add_argument('--planning-links-only', action='store_true',
+                       help='With --aggregate, build only fitted-parameter cross-game results from this analysis')
+    if number=='04':
+        p.set_defaults(subjects=[1,2,3,4,5], input_root=REPO/'logs/visualization/meta_thinker_10m_allframes')
+        p.add_argument('--reference-gamma',type=float,default=.99,help='Initial discount used for comparison')
+        p.add_argument('--reference-lambda',type=float,default=.0001,help='Initial computation cost used for comparison')
+    else:
+        p.add_argument('--utility-input',type=Path)
     p.add_argument('--forecast-input',type=Path)
     p.add_argument('--rich-reuse',type=Path)
     p.add_argument('--stage',choices=['all','prepare','analyze','render'],default='all')
@@ -80,9 +88,11 @@ def code_signature(module, render=False):
         dependencies.append(sha(Path(__file__).with_name(name)))
     backend={'temporal_pipeline':['evaluation_accumulation.py','bout_evaluation.py'],
         'control_pattern_pipeline':['control_patterns.py'], 'neural_current':['neural.py'],
-        'validation_allocation':['behavior.py'], 'revision_behavior':['behavior.py','replay_themes.py','value_updates.py'],
+        'validation_allocation':['behavior.py','baseline_export.py'], 'revision_behavior':['behavior.py','replay_themes.py','value_updates.py'],
         'policy_continuity':['replay_themes.py','value_updates.py']}.get(module.__name__.split('.')[-1],[])
     dependencies.extend(sha(Path(module.__file__).with_name(name)) for name in backend)
+    if module.__name__.split('.')[-1] in ('policy_continuity','group_results'):
+        dependencies.append(code_signature(importlib.import_module('analyses.stop1_benefit')))
     if module.__name__.split('.')[-1]=='temporal_pipeline':
         dependencies.append(code_signature(importlib.import_module('analyses.action_support')))
     if module.__name__.split('.')[-1]=='group_results':
@@ -104,11 +114,12 @@ def code_signature(module, render=False):
     return signature(dict(code=ast.dump(ast.Module(body=nodes,type_ignores=[]),include_attributes=False),dependencies=dependencies))
 
 
-def read_tables(root):
+def read_tables(root, names=None):
     import pandas as pd
     result={}
     for p in sorted((Path(root)/'tables').glob('*.csv*')):
         name=p.name.removesuffix('.gz').removesuffix('.csv')
+        if names is not None and name not in names:continue
         try:result[name]=pd.read_csv(p)
         except pd.errors.EmptyDataError:result[name]=pd.DataFrame(columns=['status'])
     return result
@@ -215,6 +226,7 @@ def _render_signature(number,module):
         neural=signature([inspect.getsource(render_neural),inspect.getsource(_plot_neural_heatmap)])
                if number in ('11','12','13') else None,
         action_support=code_signature(importlib.import_module('analyses.action_support'),True) if number=='09' else None,
+        stop1=code_signature(importlib.import_module('analyses.stop1_benefit'),True) if number=='06' else None,
         voc=code_signature(importlib.import_module('analyses.voc_relationships'),True)
             if number in ('03','05','06','07','08','09','10') else None,version='canonical-v4')
 
@@ -296,9 +308,12 @@ def render(number,module,root,tables,title):
     from common.figure_style import paper_style
     with paper_style():
         if number in ('02','03','05','06','07','08'):module.render(number,root,tables,title)
+        elif number=='04':
+            games=list(tables['parameters'].game.drop_duplicates())
+            module.render(root,tables,games,group='associations' in tables)
         elif number in ('11','12','13'):render_neural(root,tables,title)
         else:module.render(root,tables,title)
-        if number in voc.THEMES:voc.render(root,tables)
+        if number in voc.THEMES:voc.render(root,tables,number=number)
 
 
 def _render_group(number,module,root,tables,title):
@@ -311,7 +326,7 @@ def _render_group(number,module,root,tables,title):
             from analyses.control_pattern_pipeline import render_group
             render_group(root,tables,title)
         else:module.render(number,root,tables,title)
-        if number in voc.THEMES:voc.render(root,tables)
+        if number in voc.THEMES:voc.render(root,tables,number=number)
 
 
 def analyze(number,module,args,subject,game,prepared,workdir):
@@ -375,7 +390,8 @@ def _external_signature(number,args,meta,subject,game):
             for name in ('logs.csv','logs_model.csv','meta.json','meta_model.json'):add(folder/name,'training')
         baseline=getattr(args,'baseline_root',None)
         if baseline is not None:
-            for name in ('run_metrics.csv','manifest.json','qa.json'):add(Path(baseline)/name,'saved_baseline')
+            from analyses.baseline_export import metric_files
+            for path in metric_files(args):add(path,'saved_baseline')
             from analyses.validation_allocation import baseline_prediction_files
             for path in baseline_prediction_files(args,subject,game):add(path,'baseline_predictions')
     if number=='04' and getattr(args,'utility_input',None):
@@ -403,6 +419,16 @@ def _external_signature(number,args,meta,subject,game):
             from analyses.control_pattern_pipeline import RICH_FILES
             for name in RICH_FILES:add(folder/name,'rich_artifact')
     return signature(records)
+
+
+def _figure_selection_module(number):
+    if number == '05':
+        from analyses import revision_figures
+        return revision_figures
+    if number == '06':
+        from analyses import policy_figures
+        return policy_figures
+    return None
 
 
 def unit(number,args,subject,game):
@@ -433,7 +459,7 @@ def unit(number,args,subject,game):
             return dict(subject=subject,game=game,status='BLOCKED_INPUT',path=str(root),reason=str(error))
         identity=dict(theme=number,subject=subject,game=game,dataset=meta.get('dataset'),
             source=signature(meta.get('sources') or meta.get('manifest_sha256')),sample_mode=mode(args))
-    settings=clean({k:v for k,v in vars(args).items() if k not in ('subjects','games','workers','resume','stage','render_only','aggregate','outputs_root','input_root','legacy_output_layout')})
+    settings=clean({k:v for k,v in vars(args).items() if k not in ('subjects','games','workers','resume','stage','render_only','aggregate','outputs_root','input_root','legacy_output_layout','planning_links_only')})
     with ResultStore(root,identity,resume=args.resume or plot_only) as store:
         try:
             if not plot_only:
@@ -461,9 +487,19 @@ def unit(number,args,subject,game):
                 if args.stage=='analyze':
                     store.publish(required_stages=('prepare','analyze'))
                     return dict(subject=subject,game=game,status=store.meta['status'],scientific_status=_scientific_status(store.meta),path=str(root))
-            with store.stage('render',_render_signature(number,module)) as stage:
+            render_sig = _render_signature(number,module)
+            display = _figure_selection_module(number)
+            if display:
+                from analyses.revision_figures import published_selection
+                selection, digest = published_selection(root.parents[1], identity,
+                    store.meta['stages']['analyze']['signature'], display.TABLE, members_only=number=='06')
+                render_sig.update(selection=digest, figure_selection=sha(display.__file__))
+            with store.stage('render',render_sig) as stage:
                 if not stage.reused:
-                    render(number,module,stage.path,read_tables(stage.path),f'{game} · sub{subject:03d}')
+                    tables=read_tables(stage.path, display.FIGURE_TABLES if display else None)
+                    if display:
+                        tables[display.TABLE]=selection
+                    render(number,module,stage.path,tables,f'{game} · sub{subject:03d}')
             store.publish()
         except FileNotFoundError as error:
             store.blocked_input(str(error))
@@ -533,11 +569,32 @@ def group(number,args):
                     results.append(dict(game=game,path=str(root),status=store.meta['status'],scientific_status=_scientific_status(store.meta)))
                     continue
             _group_scope(number,store)
-            with store.stage('render',_render_signature(number,group_results)) as stage:
+            render_sig = _render_signature(number,group_results)
+            display = _figure_selection_module(number)
+            if display:
+                if sorted(args.subjects)!=sorted(identity['subjects']):
+                    raise ValueError(f'{number} group selection requires the subjects of the saved group')
+                render_sig['figure_selection']=sha(display.__file__)
+            with store.stage('render',render_sig) as stage:
                 if not stage.reused:
                     title=f'{game} · participant comparison' if number=='10' else f'{game} · equal participant'
-                    _render_group(number,group_results,stage.path,read_tables(stage.path),title)
+                    tables=read_tables(stage.path, display.FIGURE_TABLES if display else None)
+                    if display:
+                        selection=display.agreement_table(tables, identity['subjects'])
+                        stage.write_table(display.TABLE, selection)
+                        tables[display.TABLE]=selection
+                    _render_group(number,group_results,stage.path,tables,title)
             store.publish()
+        if display:
+            # Individual analyses can precede the cohort. Refresh their display
+            # once the cohort selection is published, using only existing tables.
+            from copy import copy
+            redraw=copy(args)
+            redraw.render_only=True
+            for participant in identity['subjects']:
+                result=unit(number,redraw,participant,game)
+                if result['status']!='COMPLETED':
+                    raise ResultStoreError(f'Could not refresh participant {number} figures: {result}')
         results.append(dict(game=game,path=str(root),status=store.meta['status'],scientific_status=_scientific_status(store.meta)))
     return results
 
@@ -561,8 +618,20 @@ def main(number):
         p.error('--baseline-predictions-root requires --baseline-root')
     if number=='00' and (args.render_only or args.stage=='render'):
         p.error('00 has no figures; --render-only / --stage render are unsupported')
+    if number=='04':
+        from analyses.planning_parameters import run
+        run(args);return
+    links_only = getattr(args, 'planning_links_only', False)
+    if links_only and not args.aggregate:
+        p.error('--planning-links-only requires --aggregate')
     if args.aggregate:
-        print(json.dumps(group(number,args),indent=2));return
+        results = [] if links_only else group(number,args)
+        if number in ('05','07') and (links_only or len(args.games) > 1):
+            from analyses.planning_links import downstream_group
+            path = downstream_group(number,args)
+            if path:
+                results.append(dict(game='cross_game', path=path))
+        print(json.dumps(results,indent=2));return
     tasks=[(number,args,s,g) for s in args.subjects for g in args.games]
     results=[]
     if args.workers==1:

@@ -71,18 +71,21 @@ def test_every_canonical_dispatch_applies_style(number, group, tmp_path, monkeyp
         assert fig.get_size_inches()[0] >= 6.5
         saved.append(path)
     monkeypatch.setattr(Figure, 'savefig', inspect)
-    def draw(*args):
+    def draw(*args, **kwargs):
         fig = legacy_figure()
         fig.tight_layout(rect=(0, .15, 1, .85))
         fig.savefig(tmp_path / 'test.png', dpi=80)
         plt.close(fig)
-    monkeypatch.setattr(voc, 'render', lambda *args: None)
+    def skip_supplement(root, tables, **kwargs):
+        assert kwargs['number'] == number
+    monkeypatch.setattr(voc, 'render', skip_supplement)
     monkeypatch.setattr(cli, 'render_neural', draw)
     if group and number == '10':
         from analyses import control_pattern_pipeline
         monkeypatch.setattr(control_pattern_pipeline, 'render_group', draw)
     before = {key: matplotlib.rcParams[key] for key in PAPER_RC}
-    (cli._render_group if group else cli.render)(number, SimpleNamespace(render=draw), tmp_path, {}, 'unused')
+    tables = {'parameters': pd.DataFrame({'game': ['pong']})} if number == '04' else {}
+    (cli._render_group if group else cli.render)(number, SimpleNamespace(render=draw), tmp_path, tables, 'unused')
     assert len(saved) == 1
     assert all(matplotlib.rcParams[key] == value for key, value in before.items())
     assert Figure.savefig is inspect
@@ -121,11 +124,29 @@ def test_shared_style_only_invalidates_render_signature(monkeypatch):
 def test_real_renderers_from_saved_tables_only(number, tmp_path, monkeypatch):
     tables = {
         '02': {'run_scores': pd.DataFrame([dict(subject=1, population=p, accuracy=.7, log_score=-.4)
-                                           for p in ('all', 'persist', 'switch')])},
-        '03': {'budget_distribution': pd.DataFrame([dict(subject=1, budget=k, probability=.5) for k in (1, 2)])},
-        '04': {'voc_utility_regression': pd.DataFrame([dict(protocol='paired', nominal_step=1e7,
-                mean_task_reward_difference=.3, utility_mean=.2, utility_voc_slope=.1,
-                slope_ci_low=.05, slope_ci_high=.15)])},
+                                           for p in ('all', 'persist', 'switch')]),
+               'training_curves': pd.DataFrame([
+                   dict(subject=1, real_step=50000, metric=metric, value=.5)
+                   for metric in ('actor/bc_loss', 'model/policy_loss', 'mean_budget',
+                                  'rmean_episode_return')])},
+        '03': {
+            'budget_distribution': pd.DataFrame([dict(subject=1, budget=k, probability=(1/15 if k else 0.))
+                                                  for k in range(16)]),
+            'continuation_by_search_step': pd.DataFrame([dict(subject=1, search_steps=1, probability=.5, actual=.5)]),
+            'continuation_by_depth': pd.DataFrame([dict(subject=1, depth=1, probability=.5, actual=.5)]),
+            'state_budget': pd.DataFrame([dict(subject=1, metric='M', bin=0, budget=2)]),
+            'task_state_curves': pd.DataFrame([dict(subject=1, metric='visual_change', bin=0, budget=2, voc=.1)]),
+            'observational_gramian': pd.DataFrame([dict(subject=1, run='r1', trace=1.,
+                                                        largest_eigenvalue=1., effective_rank=1.)]),
+        },
+        '04': {
+            'parameters': pd.DataFrame([dict(subject=1, game='pong', reference_gamma=.99,
+                                             lambda_change_pct=.8, first_free_stop_rate=.5)]),
+            'depth_distribution': pd.DataFrame(dict(game=['pong']*5, depth=[0, 1, 2, 15, 16],
+                                                    weight=.98**np.array([0, 1, 2, 15, 16]),
+                                                    fraction=[.2, .4, .1, .2, .1])),
+            'budget_distribution': pd.DataFrame(dict(game=['pong']*2, budget=[1,2], fraction=[.5,.5])),
+        },
     }
     name = {'11': 'encoding', '12': 'decoding', '13': 'rsa'}.get(number)
     if name:
@@ -137,12 +158,38 @@ def test_real_renderers_from_saved_tables_only(number, tmp_path, monkeypatch):
     seen = []
     def inspect(fig, path, **kwargs):
         assert_style(fig, **kwargs)
+        if Path(path).stem == 'planning_budget_histogram':
+            ax, = fig.axes
+            np.testing.assert_array_equal(ax.get_xticks(), [1, 5, 10, 15])
+            bars = ax.patches
+            np.testing.assert_allclose([bar.get_x() + bar.get_width()/2 for bar in bars], np.arange(1, 16))
+            np.testing.assert_allclose([bar.get_height() for bar in bars], 1/15)
+            first, second = bars[:2]
+            left, right = ax.get_xlim()
+            interbar_gap = second.get_x() - (first.get_x() + first.get_width())
+            assert first.get_x() - left == pytest.approx(interbar_gap)
+            assert right == pytest.approx(bars[-1].get_x() + bars[-1].get_width())
+        if Path(path).stem == 'discount_at_visited_depth':
+            for ax in fig.axes:
+                np.testing.assert_array_equal(ax.get_xticks(), np.arange(1, 16, 2))
+                assert ax.get_xlim() == (1, 15)
+                for line in ax.lines:
+                    assert np.all((line.get_xdata() >= 1) & (line.get_xdata() <= 15))
+            visits = fig.axes[1].lines[0]
+            np.testing.assert_array_equal(visits.get_xdata(), [1, 2, 15])
+            np.testing.assert_allclose(visits.get_ydata(), [.4, .1, .2])
         seen.append(path)
     monkeypatch.setattr(Figure, 'savefig', inspect)
     monkeypatch.setattr(cli, 'prepare_native', lambda *a, **kw: pytest.fail('Rendering reopened raw inputs'))
     module = __import__('analyses.' + cli.MODULES[number], fromlist=['render'])
     cli.render(number, module, tmp_path, frames, 'Must not appear')
     assert len(seen) >= 2
+    if number == '02':
+        assert [Path(p).name for p in seen] == ['recorded_training_return.png', 'recorded_training_return.pdf']
+    if number == '03':
+        expected = {f'{name}.{ext}' for name in ('planning_budget_histogram', 'continuation_by_search_step')
+                    for ext in ('png', 'pdf')}
+        assert {Path(p).name for p in seen} == expected
     for key, frame in frames.items():
         pd.testing.assert_frame_equal(frame, original[key])
 

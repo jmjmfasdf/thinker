@@ -60,8 +60,14 @@ def test_all_panels_have_large_fonts_and_no_titles(tmp_path, tables, monkeypatch
 
     monkeypatch.setattr(Figure, 'savefig', inspect_figure)
     artifacts = human.render(tmp_path / 'result', tables, 'This title must not appear')
-    assert len(saved) == len(artifacts) == 22
-    assert len({Path(name).stem for name in saved}) == 11
+    panels = {
+        'action_distribution', 'bout_duration_noop_active', 'duration_by_action',
+        'switch_destinations', 'cosyne_fig2A_action_persistence',
+        'cosyne_fig2B_duration_prediction', 'cosyne_fig2C_duration_switch_probability',
+    }
+    expected = {f'{panel}.{ext}' for panel in panels for ext in ('png', 'pdf')}
+    assert set(saved) == expected
+    assert len(saved) == len(artifacts) == len(expected)
     assert {'NOOP', 'RIGHT', 'NOOP → active', 'Active → NOOP',
             'Active → any other action', 'Any action switch'} <= set(legend_labels)
     assert all(matplotlib.rcParams[key] == value for key, value in prior.items())
